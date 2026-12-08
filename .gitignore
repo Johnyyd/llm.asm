@@ -17,3 +17,4 @@ checkpoints/
 __pycache__/
 *.log
 /nasm-*
+/.playwright-mcp
