@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic-settings
+python-dotenv
+websockets
+httpx
+pydub
+python-multipart
+ddgs
+wyoming
