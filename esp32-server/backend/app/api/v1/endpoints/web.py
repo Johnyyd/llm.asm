@@ -38,6 +38,8 @@ HTML_CONTENT = """
         .mic-btn { background: #f44336; }
         .mic-btn:hover { background: #d32f2f; }
         .mic-btn.recording { animation: pulse 1s infinite; }
+        .audio-player { display: none; width: 100%; margin-top: 12px; }
+        .audio-status { display: none; color: #b0b0b0; font-size: 12px; margin-top: 8px; text-align: center; }
         @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.5; } 100% { opacity: 1; } }
     </style>
 </head>
@@ -52,6 +54,8 @@ HTML_CONTENT = """
             <input type="text" id="textInput" placeholder="Nhập câu lệnh..." onkeypress="if(event.key === 'Enter') submitText()">
             <button id="sendBtn" onclick="submitText()">Gửi</button>
         </div>
+        <audio id="audioPlayer" class="audio-player" controls preload="auto"></audio>
+        <div id="audioStatus" class="audio-status"></div>
     </div>
     <script>
         let ws;
@@ -81,6 +85,50 @@ HTML_CONTENT = """
             }
         }
 
+        function setAudioStatus(message) {
+            const status = document.getElementById('audioStatus');
+            status.textContent = message || '';
+            status.style.display = message ? 'block' : 'none';
+        }
+
+        function clearAudioPlayer() {
+            const player = document.getElementById('audioPlayer');
+            player.pause();
+            player.removeAttribute('src');
+            player.load();
+            player.style.display = 'none';
+            setAudioStatus('');
+        }
+
+        function playAudioUrl(url, mimeType) {
+            const player = document.getElementById('audioPlayer');
+            player.pause();
+            player.src = url;
+            player.style.display = 'block';
+            player.load();
+            setAudioStatus('Đang phát âm thanh...');
+
+            player.onplaying = () => setAudioStatus('');
+            player.onended = () => setAudioStatus('');
+            player.onerror = () => setAudioStatus('Không phát được audio. Bấm Play hoặc kiểm tra format.');
+
+            const startPlayPromise = player.play();
+            if (startPlayPromise !== undefined) {
+                startPlayPromise
+                    .then(() => setAudioStatus(''))
+                    .catch((error) => {
+                        if (error.name === 'NotAllowedError') {
+                            setAudioStatus('Bấm Play để nghe. Browser chặn autoplay; nhấn gửi/click trang trước.');
+                        } else if (error.name === 'NotSupportedError') {
+                            setAudioStatus('Format audio không hỗ trợ hoặc file không tải được.');
+                        } else {
+                            setAudioStatus('Không phát được audio: ' + (error.message || error));
+                        }
+                        console.warn('Audio play failed:', error);
+                    });
+            }
+        }
+
         function connect() {
             const protocol = window.location.protocol === "https:" ? "wss" : "ws";
             ws = new WebSocket(`${protocol}://${window.location.host}/ws/chat`);
@@ -92,6 +140,7 @@ HTML_CONTENT = """
                     currentBotMsgDiv.className = 'msg bot';
                     document.getElementById('chatBox').appendChild(currentBotMsgDiv);
                     typingQueue = "";
+                    clearAudioPlayer();
                 } else if (data.type === 'chunk') {
                     if (currentBotMsgDiv) {
                         typingQueue += data.content;
@@ -100,6 +149,13 @@ HTML_CONTENT = """
                 } else if (data.type === 'end') {
                     document.getElementById('sendBtn').disabled = false;
                     document.getElementById('sendBtn').innerText = 'Gửi';
+                } else if (data.type === 'audio') {
+                    playAudioUrl(data.url, data.mime_type || 'audio/wav');
+                } else if (data.type === 'audio_status') {
+                    setAudioStatus(data.content || '');
+                } else if (data.type === 'audio_error') {
+                    setAudioStatus(data.content || 'Không tạo được âm thanh.');
+                    console.warn('Audio error:', data.content);
                 } else if (data.type === 'transcription') {
                     appendMsg(data.content, 'user');
                 }
@@ -188,27 +244,41 @@ class WebSubmitRequest(BaseModel):
 
 @router.post("/submit")
 async def handle_web_submit(request: Request, body: WebSubmitRequest):
-    # 1. Gọi AI xử lý text
     reply_text = await process_text_intent(body.text)
-    
-    # 2. Tạo âm thanh TTS qua Wyoming/Piper local; output WAV
-    audio_bytes = await synthesize_speech(reply_text)
-    
-    if audio_bytes:
-        try:
+    web_audio_url: str | None = None
+    audio_error: str | None = None
+
+    try:
+        audio_bytes = await synthesize_speech(reply_text)
+        if audio_bytes:
             filename = f"answer_{int(time.time())}.wav"
             filepath = os.path.join("static", filename)
             with open(filepath, "wb") as f:
                 f.write(audio_bytes)              # WAV already; no MP3 conversion
+            web_audio_url = f"/static/{filename}"
             base_url = str(request.base_url).rstrip('/')
-            media_url = f"{base_url}/static/{filename}"
+            media_url = f"{base_url}{web_audio_url}"
             print(f"Đã tạo audio URL: {media_url}")
-            result = await play_audio_on_ha(media_url, "media_player.phong_ngu_esp32_s3_loa_esp32")
-            print(f"Kết quả gọi HA: {result}")
-        except Exception as e:
-            print(f"Lỗi lưu/gửi audio: {type(e).__name__}: {e}")
-        
-    return JSONResponse(content={"reply": reply_text})
+
+            # Keep optional HA output independent from web response audio.
+            try:
+                result = await play_audio_on_ha(media_url, "media_player.phong_ngu_esp32_s3_loa_esp32")
+                print(f"Kết quả gọi HA: {result}")
+            except Exception as e:
+                print(f"Lỗi phát HA: {type(e).__name__}: {e}")
+        else:
+            audio_error = "Không tạo được âm thanh TTS. Kiểm tra Wyoming Piper."
+    except Exception as e:
+        print(f"Lỗi lưu/gửi audio: {type(e).__name__}: {e}")
+        audio_error = "Không tạo/gửi được âm thanh TTS."
+
+    return JSONResponse(content={
+        "reply": reply_text,
+        "audio_url": web_audio_url,
+        "audio_mime": "audio/wav" if web_audio_url else None,
+        "audio_format": "wav" if web_audio_url else None,
+        "audio_error": audio_error,
+    })
 
 import json
 import asyncio
@@ -291,25 +361,58 @@ async def websocket_chat(websocket: WebSocket):
                         
                     await websocket.send_json({"type": "end"})
                     
-                    # Phát âm thanh trên loa ESP32 qua Home Assistant; output WAV local Wyoming
+                    # Local Wyoming/Piper TTS → browser audio + optional HA/ESP32.
                     if full_response.strip():
-                        audio_bytes = await synthesize_speech(full_response)
-                        if audio_bytes:
-                            try:
+                        try:
+                            await websocket.send_json({"type": "audio_status", "content": "Đang tạo âm thanh..."})
+                            audio_bytes = await synthesize_speech(full_response)
+                            if audio_bytes:
                                 filename = f"answer_{int(time.time())}.wav"
                                 filepath = os.path.join("static", filename)
                                 with open(filepath, "wb") as f:
                                     f.write(audio_bytes)   # WAV; no MP3 conversion
-                                import socket
-                                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                                s.connect(("8.8.8.8", 80))
-                                local_ip = s.getsockname()[0]
-                                s.close()
-                                media_url = f"http://{local_ip}:6000/static/{filename}"
-                                print(f"Đã tạo audio URL để phát trên ESP32: {media_url}")
-                                await play_audio_on_ha(media_url, "media_player.phong_ngu_esp32_s3_loa_esp32")
-                            except Exception as e:
-                                print(f"Lỗi phát loa ESP32 từ Web UI: {e}")
+                                web_audio_url = f"/static/{filename}"
+
+                                # Always return audio to THIS web client.
+                                await websocket.send_json({
+                                    "type": "audio",
+                                    "url": web_audio_url,
+                                    "mime_type": "audio/wav",
+                                    "format": "wav",
+                                })
+
+                                # Optionally play the same file on HA / ESP32; never block web output.
+                                try:
+                                    import socket
+                                    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                                    try:
+                                        s.connect(("8.8.8.8", 80))
+                                        local_ip = s.getsockname()[0]
+                                    finally:
+                                        s.close()
+                                    public_base = (
+                                        os.environ.get("PUBLIC_BASE_URL") or f"http://{local_ip}:6060"
+                                    ).rstrip("/")
+                                    ha_media_url = f"{public_base}{web_audio_url}"
+                                    print(f"Đã tạo audio URL: {ha_media_url}")
+                                    await play_audio_on_ha(ha_media_url, "media_player.phong_ngu_esp32_s3_loa_esp32")
+                                except Exception as e:
+                                    print(f"Lỗi phát loa ESP32 qua Home Assistant: {type(e).__name__}: {e}")
+                            else:
+                                print("Lỗi phát loa ESP32 từ Web UI: Wyoming TTS không trả audio.", flush=True)
+                                await websocket.send_json({
+                                    "type": "audio_error",
+                                    "content": "Không tạo được âm thanh TTS. Kiểm tra Wyoming Piper.",
+                                })
+                        except Exception as e:
+                            print(f"Lỗi phát loa ESP32 từ Web UI: {type(e).__name__}: {e}")
+                            try:
+                                await websocket.send_json({
+                                    "type": "audio_error",
+                                    "content": "Không tạo/gửi được âm thanh TTS. Kiểm tra Piper + server logs.",
+                                })
+                            except Exception:
+                                pass
                     
     except (WebSocketDisconnect, WebSocketDisconnected):
         print("Web UI client ngắt kết nối WebSocket.")

@@ -5,7 +5,8 @@ Một backend đa chức năng được thiết kế để hoạt động cùng 
 ## 🚀 Tính năng nổi bật
 - **FastAPI Server**: Cung cấp các API RESTful tốc độ cao để quản lý Chat, Audio, Web UI.
 - **Tích hợp LLM local**: Dùng [`llm.asm`](../) Phase 1 `asm-llm`, model Qwen3 `.asmbin`, **không cloud / không `AsyncOpenAI` cho LLM**. Host-side agent wrapper tự render + validate JSON tool calls; output `/api/v1/openai` vẫn **tương thích format** OpenAI, không phải gọi OpenAI.
-- **Xử lý âm thanh full-local Wyoming**: `wyoming-whisper` STT + `wyoming-piper` TTS + `openWakeWord`; Pydub + FFmpeg convert audio. `esp32-backend` **Conversation-only**, không Groq, không Edge-TTS, không cloud TTS. Output `audio_service` / web `/ws/chat` là **WAV**, không MP3 Edge.
+- **Xử lý âm thanh full-local Wyoming**: `wyoming-whisper` STT + `wyoming-piper` TTS + `openWakeWord`; Pydub + FFmpeg convert audio. `esp32-backend` **Conversation-only**, không Groq, không Edge-TTS, không cloud TTS. Output `audio_service` / web là **WAV**, không MP3 Edge.
+- **Web TTS output**: `/ws/chat`, `/submit`, web `/`. Sau `[end]`, server gửi `audio` + `url` + `mime_type=audio/wav` + `format=wav`, hoặc `audio_error`; `/submit` trả `audio_url`. Browser nhúng `<audio controls>`, `HTMLMediaElement.play()`, `NotAllowedError` → native Play; `audio_status`. **Không cần Home Assistant cho audio web;** optional `play_audio_on_ha`, `PUBLIC_BASE_URL`.
 - **Tích hợp Home Assistant (HA)**: 
   - Gọi API HA để điều khiển các thiết bị nhà thông minh (Smart Home).
   - **Wyoming Server (Port 10500)**: Tích hợp trực tiếp với tính năng Voice Assistant của Home Assistant.
