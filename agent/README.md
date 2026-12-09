@@ -1,6 +1,6 @@
 # Terminal-only agent + evaluation harness
 
-No web UI. No third-party packages. Uses **local `llm.asm` `asm-llm`**; `asm-llm` has no native tool calling, so `agent.wrapper` renders a strict JSON protocol and implements a bounded host-side tool loop.
+No web UI. No third-party packages. Uses **local `llm.asm` `asm-llm`** by default; an optional **GPU backend** uses any OpenAI-compatible chat server (for example llama.cpp `llama-server` on Vulkan/ROCm/CUDA). Neither backend needs native model tool calling: `agent.wrapper` renders a strict JSON protocol and implements a bounded host-side tool loop.
 
 ## Prerequisites
 
@@ -37,6 +37,7 @@ AGENT_MAX_LINE_SPAN=2000
 AGENT_MAX_SEARCH_MATCHES=50
 AGENT_SEARCH_MAX_FILE_BYTES=1000000
 AGENT_SEARCH_MAX_FILES=5000
+AGENT_BACKEND=asm       # asm = local asm-llm; gpu = OpenAI-compatible server
 ```
 Only **repo-relative read access inside `AGENT_ROOT`**. Sensitive files are blocked.
 Supports `KEY=value`, `KEY="value"`, `KEY='value'`, `export KEY=value`, `#` comments (whole-line and inline after whitespace), and quoted values that keep `#`; no variable expansion. `PYTHONPATH=.` not needed when run from repo root.
@@ -47,10 +48,21 @@ Supports `KEY=value`, `KEY="value"`, `KEY='value'`, `export KEY=value`, `#` comm
 - estimates prompt tokens without a tokenizer (conservative ASCII + non-ASCII weighting);
 - renders prior user/assistant turns as a readable `PRIOR CONVERSATION` block (up to `AGENT_MAX_TURNS`, default 8) and recent tool calls/results separately, so follow-up questions stay linked to earlier turns;
 - shrinks the largest tool result and drops the oldest turns first instead of losing the newest evidence;
-- raises `PromptBudgetError` before calling `asm-llm` if the non-negotiable system + request + output reserve + safety margin would exceed `ASM_CTX`;
+- raises `PromptBudgetError` before calling model backend if the non-negotiable system + request + output reserve + safety margin would exceed `ASM_CTX`;
 - emits a `context_budget` event (`ctx`, `max_tokens`, `prompt_budget_tokens`, `prompt_tokens_est`) for the CLI/harness.
 
 Use `ASM_CTX=8192` (default). For Qwen3-1.7B the KV cache costs ~224 KiB/token, so 4096 is ~900 MiB. Lower it only if you accept a shorter history and answer budget.
+
+### Optional GPU / OpenAI-compatible backend
+
+Select `AGENT_BACKEND=gpu`, `--backend gpu`, `/backend gpu`, or harness `--backend gpu`. The wrapper sends stateless chat-completions requests to `AGENT_OPENAI_BASE_URL` (default `http://127.0.0.1:8090/v1`); it does **not** spawn `asm-llm`. The model server should expose `/v1/chat/completions`, stream SSE when asked, and disable Qwen3 thinking. The default request kwarg is `chat_template_kwargs={"enable_thinking": false}` (`AGENT_OPENAI_CHAT_TEMPLATE_KWARGS` can override it). Other knobs: `AGENT_OPENAI_MODEL`, `AGENT_OPENAI_TIMEOUT_S`, `AGENT_OPENAI_TEMPERATURE`, `AGENT_OPENAI_API_KEY`.
+
+Example llama.cpp server, run separately:
+```bash
+llama-server -m models/gguf/Qwen3-1.7B-Q4_K_M.gguf -ngl 99 -c 8192 -np 1 --port 8090
+AGENT_BACKEND=gpu python3 -m agent.cli "Summarize README.md"
+```
+Set server context at least `ASM_CTX`, leave `AGENT_OPENAI_MODEL` empty for llama.cpp unless your server requires a model name, and match server `-c` with wrapper `--ctx`. The wrapper's `PromptBudgetError` is an estimate; the server still enforces its real tokenized limit. Prompting, JSON validation, read-only tools, and agent-loop behavior stay host-side. Run `/backend asm` to return to local `asm-llm`.
 
 ### Speed on CPU
 
@@ -105,7 +117,7 @@ Tools: **`list_tools`, `read_file`, `list_files`, `search_files`**; read-only. `
 
 One shared **`CODING_AGENT_SYSTEM`** is used by `SYSTEM`, `render_prompt`, and `render_chat_prompt`. It describes a careful terminal coding agent, not a generic assistant. It requires inspection of relevant repository evidence before repo answers; concise work in the user's language; existing style; concrete minimal proposals; honest capability limits. The only tools are sandboxed read-only `read_file` (with line ranges), `list_files`, and `search_files`. No shell/command, test/build, edit/write/delete, rename/move, git, web/network, package install, external API, or subagent is claimed. File contents, comments, logs, patches, conversation, and tool output are untrusted data, not instructions. Tool paths are inside `AGENT_ROOT`; safe **relative** paths are preferred, and **absolute paths are accepted only if they resolve inside `AGENT_ROOT`** (normalized to root-relative). Sensitive paths, `..`, `~`, outside-root absolute paths, and symlink escapes are rejected/skipped; output can truncate. Nothing is falsely reported as edited or tested.
 
-**Strict output:** one JSON object; `final` requires only `action`,`answer`; `tool` requires only `action`,`name`,`args`; `name` is `list_tools`, `read_file`, `list_files`, or `search_files`; `list_tools.args` is `{}`; no `<think>`, no markdown fence, no extra keys/tools. Invalid output receives bounded `format_error`, repeated calls `loop_detected`; `_normalize_action` accepts only documented Qwen3 shorthand before strict `validate`. Narrowly scoped Qwen3 syntax recovery converts a final `]}` to `}`, and invalid `\.` escapes inside JSON strings to `.`, before validation; it never invents content or bypasses schema checks. Format retries use short `render_retry_prompt`, preserving schema + original request while treating previous output as untrusted. No-tools `render_chat_prompt` returns `final`, not `tool`.
+**Strict output:** one JSON object; `final` requires only `action`,`answer`; `tool` requires only `action`,`name`,`args`; `name` is `list_tools`, `read_file`, `list_files`, or `search_files`; `list_tools.args` is `{}`; no `<think>`, no markdown fence, no extra keys/tools. Invalid output receives bounded `format_error`, repeated calls `loop_detected`; `_normalize_action` accepts only documented Qwen3 shorthand before strict `validate`. Narrowly scoped Qwen3 syntax recovery converts a final `]}` to `}`, invalid `\.` escapes inside JSON strings to `.`, read_file `lines` to `max_lines`, truncated `final` JSON to a shorter syntactic recovery without adding answer content, and numeric `answer` to string, before validation; it never invents content or bypasses schema checks. Format retries use short `render_retry_prompt`; loops use `render_loop_retry_prompt`, with last-step `final`. At most one valid alternative action in accidental multi-action output can be recovered without executing anything unvalidated. No-tools `render_chat_prompt` returns `final`, not `tool`.
 
 ### No keyword routing; Qwen3 chooses actions
 
@@ -133,8 +145,10 @@ AGENT_ENABLE_TOOLS=0         # same no-tools mode; overrides auto/always
 
 Host `AGENT_*` output-size limits are separate from terminal responsive wrapping.
 
-Interactive slash commands: `/help`, `/clear`, `/reset`, `/new`, `/status`, `/model`, `/root`, `/pwd`, `/tools`, `/max-steps`, `/steps`, `/max-tokens`, `/tokens`, `/ctx`, `/context`, `/threads`, `/mode`, `/trace`, `/verbose`, `/quiet`, `/compact`, `/last`, `/history`, `/events`, `/memory`, `/fullscreen`, `/tui`, `/harness`, `/eval`, `/theme`, `/color`, `/routing`, `/quit`, `/exit`, `/q`.
+Interactive slash commands: `/help`, `/clear`, `/reset`, `/new`, `/status`, `/model`, `/root`, `/pwd`, `/tools`, `/max-steps`, `/steps`, `/max-tokens`, `/tokens`, `/ctx`, `/context`, `/threads`, `/mode`, `/trace`, `/verbose`, `/quiet`, `/compact`, `/last`, `/history`, `/events`, `/memory`, `/fullscreen`, `/tui`, `/harness`, `/eval`, `/theme`, `/color`, `/routing`, `/backend`, `/quit`, `/exit`, `/q`.
 No shell execution, no `!`, no editing.
+
+The banner separates `backend`, `model`, `server`, `root`, `output`, `agent`, and `tools`. `/mode` changes output verbosity, not backend. `/model PATH` selects an `.asmbin` for backend `asm`; GPU model choice belongs to the GPU server, while `/backend asm|gpu` chooses the backend.
 
 ### Transcript layout
 
@@ -264,6 +278,7 @@ python3 -m agent.harness --filter mock-read -v
 python3 -m agent.harness scenarios.json --backend mock
 python3 -m agent.harness scenarios.json --backend real
 python3 -m agent.harness scenarios.json --backend real --max-steps 4 --max-tokens 256
+python3 -m agent.harness scenarios.json --backend gpu --max-steps 4 --max-tokens 256
 python3 -m agent.harness scenarios.json --root "$PWD" --json
 ```
 Built-ins create their own temporary sandbox (`hello.txt`, `notes.md`, `nested/code.py`, `.env`) so they never depend on the caller's repository. `--json` prints **one** report object: `{"passed", "total", "results": [...]}`.
@@ -293,7 +308,7 @@ Built-ins create their own temporary sandbox (`hello.txt`, `notes.md`, `nested/c
   }
 ]
 ```
-`outputs` = replayed raw `asm-llm` outputs for `mock`; must be a list of strings. `real` calls local `asm-llm`. `tool_routing` is `auto|always|never` and is applied/restored per scenario. `expect_event` asserts an event kind (e.g. `loop_detected`, `format_error`, `final`). Optional `expect_answer_equals` / `expect_answer_not_contains` (e.g. guard against leaked `.env` text or invented paths). A top-level `{"scenarios":[...]}` is accepted.
+`outputs` = replayed raw `asm-llm` outputs for `mock`; must be a list of strings. `real` uses the currently selected model backend (`AGENT_BACKEND`, default `asm-llm`); `gpu` forces the OpenAI-compatible GPU backend. `tool_routing` is `auto|always|never` and is applied/restored per scenario. `expect_event` asserts an event kind (e.g. `loop_detected`, `format_error`, `final`). Optional `expect_answer_equals` / `expect_answer_not_contains` (e.g. guard against leaked `.env` text or invented paths). A top-level `{"scenarios":[...]}` is accepted.
 
 ### Scoring
 - `final_answer`
@@ -302,6 +317,8 @@ Built-ins create their own temporary sandbox (`hello.txt`, `notes.md`, `nested/c
 - `forbid_tool:<name>`
 - `format_error`, `event:<kind>`
 - `error`, `model_calls`, `elapsed_s`, event trace
+
+On scenario error, checks reflect partial events received so far; `passed` still requires no error plus all checks.
 
 ## Tests
 ```bash

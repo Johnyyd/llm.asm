@@ -130,9 +130,11 @@ def _run_turn(screen: Any, cli: AgentCli, request: str, transcript: list[tuple[s
             status["phase"] = "thinking"
             status["detail"] = ""
         elif kind == "format_error":
-            _append(transcript, "system", "invalid model output; retrying")
+            error_detail = _clip(str(event.get("error", "invalid output")).splitlines()[0], 160)
+            _append(transcript, "system", "invalid model output; retrying" + (f" · {error_detail}" if error_detail else ""))
         elif kind == "loop_detected":
-            _append(transcript, "system", "repeated call; corrected retry")
+            name = str(event.get("name", "tool"))
+            _append(transcript, "system", f"repeated {name}; requesting final or a different action")
         render()
 
     try:
@@ -240,7 +242,12 @@ def _render(
         pass
 
     _add(screen, 0, 0, f"asm-llm Agent v{VERSION} · fullscreen", width, attr_accent | curses.A_BOLD if hasattr(curses, "A_BOLD") else attr_accent)
-    _add(screen, 1, 0, f"{cli.agent_mode()} · {cli.mode} · {aw.MODEL.name} · {root}{branch}", width, curses.A_DIM if hasattr(curses, "A_DIM") else 0)
+    backend = aw.active_backend()
+    if backend == "gpu":
+        model = aw.OPENAI_MODEL or "server default"
+    else:
+        model = aw.MODEL.name
+    _add(screen, 1, 0, f"{cli.agent_mode()} · {cli.mode} · {backend} · {model} · {root}{branch}", width, curses.A_DIM if hasattr(curses, "A_DIM") else 0)
     _add(screen, 2, 0, "─" * max(1, width - 1), width, curses.A_DIM if hasattr(curses, "A_DIM") else 0)
 
     body_top = 3

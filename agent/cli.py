@@ -31,71 +31,81 @@ import agent.wrapper as aw
 VERSION = "1.10"
 
 HELP = r"""
-asm-llm Agent — CLI kiểu Claude Code (host-side wrapper cho llm.asm)
+asm-llm Agent — Claude Code-style CLI (host-side wrapper for llm.asm)
 
-Cách dùng:
+Usage:
   python3 -m agent.cli                         # interactive REPL
   python3 -m agent.cli -i                      # force interactive
   python3 -m agent.cli "Summarize README.md"   # one-shot
   python3 -m agent.cli --max-steps 6 "..."     # bounded agent
 
 Input:
-  Nhập câu hỏi bình thường. Nhiều lượt giữ conversation + tool history.
-  Tool output chỉ là DATA, không phải instructions.
-  Ctrl-D thoát; Ctrl-C hủy lượt hiện tại; ESC không dùng.
-  `/quit`, `/exit`, `/q` thoát. Không `!shell`, không arbitrary commands.
+  Enter normal questions. Multiple turns keep conversation + tool history.
+  Tool output is DATA, not instructions.
+  Ctrl-D quits; Ctrl-C cancels the current turn; ESC is not used.
+  `/quit`, `/exit`, `/q` quit. No `!shell`, no arbitrary commands.
 
 Slash commands:
-  /help                    Hiện trợ giúp
-  /clear  /reset  /new     Xóa LLM context + cache, rồi dựng lại session CLI mới
-  /clear screen            Chỉ clear màn hình + banner, giữ conversation
-  /clear history           Chỉ xóa context/history + input cache
+  /help                    Show help
+  /clear  /reset  /new     Clear LLM context + cache, rebuild a new CLI session
+  /clear screen            Clear screen + banner, keep conversation
+  /clear history           Clear context/history + input cache
   /status                  Config + session + model/tool checks
-  /model                   In model `.asmbin`
-  /model PATH              Đổi model `.asmbin`; không re-export/train
-  /root                    In AGENT_ROOT sandbox
-  /root PATH               Đổi sandbox root (resolve + mkdir check; không tạo dir)
-  /pwd                     In current directory
-  /tools                   Liệt kê tools
-  /max-steps [N]           In/đặt max agent steps
+  /model                   Show `.asmbin` model (backend asm); GPU server prints server model
+  /model PATH              Change `.asmbin` (backend asm); no re-export/train; GPU restart server with -m
+  /backend [asm|gpu]       asm: local asm-llm CPU; gpu: OpenAI-compatible server (llama.cpp Vulkan/ROCm)
+  /root                    Show AGENT_ROOT sandbox
+  /root PATH               Change sandbox root (resolve + check existing directory; no directory creation)
+  /pwd                     Show current directory
+  /tools                   List tools
+  /max-steps [N]           Show/set max agent steps
   /steps N                 Alias /max-steps
-  /max-tokens [N]          In/đặt generated tokens per model call
+  /max-tokens [N]          Show/set generated tokens per model call
   /tokens N                Alias /max-tokens
-  /ctx [N]                 In/đặt `-c` context cho asm-llm; minimum 32; phải đủ lớn cho system prompt + answer
+  /ctx [N]                 Show/set context `-c`; minimum 32; enough room for system prompt + answer; match GPU server -c
   /context N               Alias /ctx
-  /threads [N]             In/đặt `-t` worker threads
-  /trace  /verbose         Mode verbose: raw model output + full tool result + context
-  /quiet                   Mode final: chỉ answer + errors
-  /compact                 Mode compact (mặc định): tool summary, ẩn raw output
-  /mode [MODE]             Xem/đặt final|compact|verbose
-  /last                    In lại answer trước, không gọi LLM
-  /fullscreen  /tui        Mở full-screen curses transcript; quay lại với /quit hoặc Ctrl+D
-  /history [N]             In N lượt gần nhất trong session (mặc định 6)
-  /memory                  Xem long-term memory file + status; /memory clear|on|off
-  /events [FILTER]         In event kinds + counts
-  /routing [auto|always|never]   auto/always: LLM tự chọn tool; never: tắt tool (không keyword)
-  Shift+Tab                Chuyển chat (nhanh, không tool) ↔ agent (tool) đang gõ dở; prompt + banner hiện chế độ
-  Tab                      Complete `/command`, safe `@file`; Shift+Tab chuyển mode
-  /harness [FILE] [mock|real] [-v]   Chạy evaluation harness; mặc định mock built-in
+  /threads [N]             Show/set worker threads (backend asm)
+  /trace  /verbose         Verbose: raw model output + full tool result + context
+  /quiet                   Final: answer + errors only
+  /compact                 Compact (default): tool summary, hide raw output
+  /mode [MODE]             Show/set final|compact|verbose
+  /last                    Repeat previous answer without calling the LLM
+  /fullscreen  /tui        Full-screen curses transcript; return with /quit or Ctrl+D
+  /history [N]             Show last N turns (default 6)
+  /memory                  Show long-term memory + status; /memory clear|on|off
+  /events [FILTER]         Event kinds + counts
+  /routing [auto|always|never]   auto/always: model chooses tools; never: no tools
+  Shift+Tab                Toggle chat (fast, no tools) ↔ agent (tools); preserve input in progress; prompt + banner show mode
+  Tab                      Complete `/command`, safe `@file`; Shift+Tab toggles mode
+  /harness [FILE] [mock|real|gpu] [-v]   Run evaluation harness; default mock built-in
   /eval                    Alias /harness
-  /theme                   Xem themes / accent
+  /theme                   Show themes / accent
   /theme NAME              claude ocean forest rose dracula nord minimal
-  /theme accent #RRGGBB    Accent tùy ý; /theme reset khôi phục
-  /color auto|always|never Bật/tắt ANSI; NO_COLOR=1 disables
+  /theme accent #RRGGBB    Custom accent; /theme reset restores
+  /color auto|always|never Toggle ANSI; NO_COLOR=1 disables
 
 Environment:
   ASM_LLM       default LLMASM_ROOT/build/asm-llm
   ASM_MODEL     default LLMASM_ROOT/models/qwen3-1.7b-q8_0.asmbin
-  AGENT_ROOT    sandbox root cho read_file; default LLMASM_ROOT
+  AGENT_ROOT    sandbox root for read_file; default LLMASM_ROOT
   ASM_THREADS   default 4
   ASM_CTX       default 4096 (2048 or less silently truncates the prompt tail)
   ASM_TIMEOUT   default auto; set >0 seconds to force a hard cap
-  ASM_MAX...    (agent.wrapper context limits; xem /status)
+  AGENT_BACKEND default asm; gpu = OpenAI-compatible server
+  AGENT_OPENAI_BASE_URL default http://127.0.0.1:8090/v1
+  AGENT_OPENAI_MODEL    optional model name sent to the server
+  AGENT_OPENAI_TIMEOUT_S default 300
+  AGENT_OPENAI_CHAT_TEMPLATE_KWARGS default {"enable_thinking": false}
+  ASM_MAX...    (agent.wrapper context limits; see /status)
 
-Model prerequisites:
+CPU backend prerequisites:
   make inference FAST_Q8=1
-  Qwen3 `.asmbin`; x86-64 AVX2 + FMA + F16C
-  CPU-only; no native tool calling; wrapper tự ép JSON + dispatch list_tools + read_file + list_files + search_files.
+  Qwen3 `.asmbin`; x86-64 + matching CPU features
+  No native tool calling; wrapper forces JSON + dispatch list_tools + read_file + list_files + search_files.
+
+GPU backend prerequisite:
+  llama.cpp `llama-server -m <model>.gguf -ngl 99 -c 8192 --port 8090`
+  then `AGENT_BACKEND=gpu` (or `/backend gpu`). Wrapper still uses JSON protocol + read-only tools.
 """.strip()
 
 # Kept as a compatibility alias; canonical schema lives in agent.wrapper.
@@ -748,7 +758,7 @@ SLASH_COMMANDS = sorted({
     "/help", "/clear", "/reset", "/new", "/status", "/model", "/root", "/pwd", "/tools",
     "/max-steps", "/steps", "/max-tokens", "/tokens", "/ctx", "/context", "/threads",
     "/mode", "/trace", "/verbose", "/quiet", "/compact", "/last", "/history", "/memory",
-    "/fullscreen", "/tui", "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/quit", "/exit", "/q",
+    "/fullscreen", "/tui", "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/backend", "/quit", "/exit", "/q",
 })
 
 def _git_branch(root: Path) -> str | None:
@@ -974,12 +984,16 @@ class AgentCli:
         elif kind == "format_error":
             spinner_stop()
             if mode != "final":
-                print_wrapped("  " + _marker("retry") + " invalid model output; retrying", color=warning)
+                retry_prefix = "  " + _marker("retry") + " invalid model output; retrying"
                 if mode == "verbose":
+                    print_wrapped(retry_prefix, color=warning)
                     print_wrapped(str(event.get("error", "invalid output")), color=warning)
                     previous = str(event.get("output", event.get("model_output_prefix", "")))
                     if previous:
                         print_wrapped("[previous output] " + _short(previous, 1_500), color=muted, dim=True)
+                else:
+                    error_detail = _clip(str(event.get("error", "invalid output")).splitlines()[0], 180)
+                    print_wrapped(retry_prefix + (f" · {error_detail}" if error_detail else ""), color=warning)
                 spinner_start("Thinking")
         elif kind == "context_budget":
             spinner_stop()
@@ -1012,7 +1026,7 @@ class AgentCli:
                     suffix = " · did you mean: " + ", ".join(suggestion_list)
                 else:
                     suffix = ""
-                print_wrapped(f"{_marker('warn')} repeated {name}; corrected retry{suffix}", color=warning)
+                print_wrapped(f"{_marker('warn')} repeated {name}; requesting final or a different action{suffix}", color=warning)
                 corrected = event.get("corrected_call")  # emitted in conversation; verbose rendered by next prompt
                 if mode == "verbose" and corrected:
                     print_wrapped("[corrected call candidate] " + _json(corrected, 1_500), color=muted, dim=True)
@@ -1119,7 +1133,7 @@ class AgentCli:
             )
         except KeyboardInterrupt:
             self._spinner_stop()
-            print("\n" + paint("[cancelled]", color=_tone("warning", "yellow")) + " Lượt hiện tại đã hủy.")
+            print("\n" + paint("[cancelled]", color=_tone("warning", "yellow")) + " Current turn canceled.")
             # Drop incomplete events from this turn (e.g. a tool_call with no
             # tool_result yet) so the next rendered conversation stays valid;
             # session history from earlier turns is kept. /clear wipes all.
@@ -1175,10 +1189,15 @@ class AgentCli:
             ctx_text = f"ctx {aw.CTX}"
         branch = _git_branch(aw.AGENT_ROOT)
         location = _short_root(aw.AGENT_ROOT) + (f" ({branch})" if branch else "")
+        engine = (
+            aw.MODEL.name.removesuffix(".asmbin")
+            if aw.active_backend() == "asm"
+            else "gpu:" + (aw.OPENAI_MODEL or "server")
+        )
         parts = [
             self.agent_mode(),
             self.mode,
-            aw.MODEL.name.removesuffix(".asmbin"),
+            engine,
             ctx_text,
             f"{elapsed_s:.1f}s",
             location,
@@ -1234,6 +1253,13 @@ class AgentCli:
             self.print_status()
             return False
         if command == "model":
+            if aw.active_backend() == "gpu":
+                print_wrapped("backend = gpu; model is loaded by GPU server, not an `.asmbin` file.")
+                print_wrapped("server  = " + aw.OPENAI_BASE_URL)
+                print_wrapped("model   = " + (aw.OPENAI_MODEL or "(server default)"))
+                if rest:
+                    print_wrapped("error: `/model PATH` requires backend asm; restart GPU server with another model, or `/backend asm`.", color=_tone("error", "red"))
+                return False
             if rest:
                 candidate = Path(rest).expanduser().resolve()
                 aw.MODEL = candidate
@@ -1437,6 +1463,27 @@ class AgentCli:
                 os.environ["AGENT_ENABLE_TOOLS"] = "0" if choice == "never" else "1"
                 print("routing =", choice)
             return False
+        if command in {"backend", "engine"}:
+            choice = rest.strip().lower()
+            if not choice:
+                print("backend =", aw.active_backend())
+                print("backends = asm (local asm-llm), gpu (OpenAI-compatible server)")
+                if aw.active_backend() == "gpu":
+                    print("url =", aw.OPENAI_BASE_URL)
+                    print("model =", aw.OPENAI_MODEL or "(server default)")
+                return False
+            if choice in {"asm", "cpu"}:
+                aw.BACKEND = "asm"
+                os.environ["AGENT_BACKEND"] = "asm"
+                print("backend = asm (local asm-llm)")
+            elif choice in {"gpu", "openai", "llama", "llama-server"}:
+                aw.BACKEND = "gpu"
+                os.environ["AGENT_BACKEND"] = "gpu"
+                print("backend = gpu (OpenAI-compatible server)")
+                print("url =", aw.OPENAI_BASE_URL)
+            else:
+                print("error: /backend asm|gpu")
+            return False
         if command in {"harness", "eval"}:
             from agent import harness
 
@@ -1448,7 +1495,7 @@ class AgentCli:
 
             backend = None
             for token in list(argv):
-                if token.lower() in {"mock", "real"}:
+                if token.lower() in {"mock", "real", "gpu"}:
                     backend = token.lower()
                     argv.remove(token)
                     break
@@ -1483,21 +1530,30 @@ class AgentCli:
             print_wrapped(f"{label} = {value}")
 
         row("version", VERSION)
-        row("asm_llm", f"{aw.ASM_LLM} ({'OK' if aw.ASM_LLM.is_file() else 'MISSING'})")
-        row("model", f"{aw.MODEL} ({'OK' if aw.MODEL.is_file() else 'MISSING'})")
+        backend = aw.active_backend()
+        row("backend", backend)
+        if backend == "gpu":
+            row("gpu_url", aw.OPENAI_BASE_URL)
+            row("gpu_model", aw.OPENAI_MODEL or "(server default)")
+            row("gpu_timeout_s", aw.OPENAI_TIMEOUT_S)
+        else:
+            row("asm_llm", f"{aw.ASM_LLM} ({'OK' if aw.ASM_LLM.is_file() else 'MISSING'})")
+            row("model", f"{aw.MODEL} ({'OK' if aw.MODEL.is_file() else 'MISSING'})")
+            row("threads", aw.THREADS)
         row("agent_root", f"{aw.AGENT_ROOT} ({'OK' if aw.AGENT_ROOT.is_dir() else 'MISSING'})")
-        row("threads", aw.THREADS)
         row("ctx", aw.CTX)
-        row(
-            "timeout_s",
-            aw.TIMEOUT_S
-            or f"auto (base={aw.TIMEOUT_BASE_S}s, prefill={aw.PREFILL_TOK_S}/s, decode={aw.DECODE_TOK_S}/s)",
-        )
+        if backend == "asm":
+            row(
+                "timeout_s",
+                aw.TIMEOUT_S
+                or f"auto (base={aw.TIMEOUT_BASE_S}s, prefill={aw.PREFILL_TOK_S}/s, decode={aw.DECODE_TOK_S}/s)",
+            )
         row("max_steps", self.max_steps)
         row("max_tokens", self.max_tokens)
         row("prompt_budget_tokens", aw.prompt_budget_tokens(self.max_tokens))
         row("system_tokens_est", aw.estimate_tokens(aw.SYSTEM))
-        row("timeout_est_s", aw.estimate_timeout_s(aw.estimate_tokens(aw.SYSTEM), self.max_tokens))
+        if backend == "asm":
+            row("timeout_est_s", aw.estimate_timeout_s(aw.estimate_tokens(aw.SYSTEM), self.max_tokens))
         if aw.CTX < aw.estimate_tokens(aw.SYSTEM) + self.max_tokens + aw.CONTEXT_SAFETY_TOKENS:
             row(
                 "context_warning",
@@ -1560,39 +1616,48 @@ class AgentCli:
             box_rows(subtitle, "muted")
             print(paint(bottom_left + horizontal * (inner + 2) + bottom_right, color=accent))
 
-        print_wrapped("model : " + aw.MODEL.name, width=width)
+        backend = aw.active_backend()
+        print_wrapped("backend : " + backend, width=width)
+        if backend == "gpu":
+            print_wrapped("server  : " + aw.OPENAI_BASE_URL, width=width)
+            print_wrapped("model   : " + (aw.OPENAI_MODEL or "server default"), width=width)
+        else:
+            print_wrapped("model   : " + aw.MODEL.name, width=width)
+
         root_display = str(aw.AGENT_ROOT)
         branch = _git_branch(aw.AGENT_ROOT)
         if branch:
             root_display += f" ({branch})"
-        print_wrapped("root  : " + root_display, width=width)
-        print_wrapped("mode  : " + self.mode + "  (output; /mode)", width=width, color=_tone("muted", "bright_black"), dim=True)
+        print_wrapped("root    : " + root_display, width=width)
+        print_wrapped("output  : " + self.mode + "  (/mode)", width=width, color=_tone("muted", "bright_black"), dim=True)
         chat_mode = self.agent_mode() == "chat"
         sep = " · " if unicode else " | "
         print_wrapped(
             sep.join([
-                "agent : " + self.agent_mode(),
-                "tools off" if chat_mode else "tools read-only",
+                "agent   : " + self.agent_mode(),
                 "Shift+Tab chat↔agent" if unicode else "Shift+Tab chat/agent",
             ]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
         )
         tools = (
-            "tools : disabled in chat mode; Shift+Tab to re-enable"
+            "tools   : disabled in chat mode; Shift+Tab to re-enable"
             if chat_mode
-            else "tools : list_tools + read_file + list_files + search_files (read-only)"
+            else "tools   : read-only list_tools · read_file · list_files · search_files"
         ) + (sep + "theme=" + os.environ.get("AGENT_THEME", "claude") if unicode else "")
         print_wrapped(tools, width=width, color=_tone("muted", "bright_black"), dim=True)
         print_wrapped(
-            sep.join(["/help", "/clear", "Shift+Tab", "/mode", "/trace", "/theme", "/model", "/root", "/quit"]),
+            sep.join(["/help", "/status", "Shift+Tab", "/mode", "/trace", "/backend", "/model", "/root", "/quit"]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
         )
         print()
 
-        if not aw.ASM_LLM.is_file():
-            print(paint("[warning]", color=_tone("warning", "yellow")) + f" asm-llm chưa có: {aw.ASM_LLM}; chạy `make inference FAST_Q8=1`.")
-        if not aw.MODEL.is_file():
-            print(paint("[warning]", color=_tone("warning", "yellow")) + f" model chưa có: {aw.MODEL}; trỏ `/model PATH` hoặc `ASM_MODEL`.")
+        if backend == "asm":
+            if not aw.ASM_LLM.is_file():
+                print(paint("[warning]", color=_tone("warning", "yellow")) + f" asm-llm not found: {aw.ASM_LLM}; run `make inference FAST_Q8=1`.")
+            if not aw.MODEL.is_file():
+                print(paint("[warning]", color=_tone("warning", "yellow")) + f" model not found: {aw.MODEL}; set `/model PATH` or `ASM_MODEL`.")
+        else:
+            print(paint("[gpu]", color=_tone("success", "green")) + f" OpenAI-compatible server → {aw.OPENAI_BASE_URL}; server must be running.")
         print()
 
     def repl(self) -> None:
@@ -1617,7 +1682,7 @@ class AgentCli:
                     print("\n" + paint("Bye.", color=_accent(), bold=True))
                     return
                 except KeyboardInterrupt:
-                    print("\n" + paint("[cancelled]", color=_tone("warning", "yellow")) + " Ctrl-C; /quit hoặc Ctrl-D để thoát.")
+                    print("\n" + paint("[cancelled]", color=_tone("warning", "yellow")) + " Ctrl-C; use /quit or Ctrl-D to exit.")
                     continue
 
                 if not line:
@@ -1632,7 +1697,7 @@ class AgentCli:
                         return
                     continue
                 if line.startswith("!"):
-                    print(paint("No shell execution.", color=_tone("warning", "yellow")) + " Chỉ `list_tools`, `read_file`, `list_files`, `search_files`; không `!command`.")
+                    print(paint("No shell execution.", color=_tone("warning", "yellow")) + " Only `list_tools`, `read_file`, `list_files`, `search_files`; no `!command`.")
                     continue
                 self.run_turn(line)
         finally:
@@ -1654,6 +1719,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--root", type=str, help="sandbox root; sets AGENT_ROOT for this run")
     parser.add_argument("--ctx", type=int, help="asm-llm `-c` context length")
     parser.add_argument("--threads", type=int, help="asm-llm `-t` workers")
+    _env_backend = os.environ.get("AGENT_BACKEND", "asm").strip().lower()
+    _backend_default = "gpu" if _env_backend in aw.GPU_BACKENDS else "asm"
+    parser.add_argument("--backend", choices=["asm", "gpu"], default=_backend_default,
+                        help="asm: local asm-llm CPU; gpu: OpenAI-compatible server (llama.cpp)")
     parser.add_argument("--no-trace", action="store_true", help="compact output; hide raw model/tool trace")
     parser.add_argument("--quiet", action="store_true", help="final answer + errors only")
     parser.add_argument("--trace", action="store_true", help="verbose mode; raw model output + full tool result")
@@ -1665,6 +1734,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+
+    aw.BACKEND = args.backend
+    os.environ["AGENT_BACKEND"] = args.backend
 
     if args.model:
         aw.MODEL = Path(args.model).expanduser().resolve()

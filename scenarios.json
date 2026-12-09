@@ -1,7 +1,7 @@
 [
   {
     "id": "final-hello",
-    "prompt": "Reply with a short greeting in one sentence. Do not use tools.",
+    "prompt": "Reply in Vietnamese with a short greeting in one sentence; include the word Chào. Do not use tools.",
     "outputs": [
       "{\"action\":\"final\",\"answer\":\"Chào bạn, tôi là agent chạy local.\"}"
     ],

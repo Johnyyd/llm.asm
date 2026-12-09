@@ -194,7 +194,7 @@ def score(scenario: Scenario, answer: str, events: list[dict[str, Any]]) -> list
             "expected_tool_ok",
             bool(matching_results) == scenario.expect_tool_ok,
             f"expected ok={scenario.expect_tool_ok} for {tool_name!r}; "
-            f"results={[event.get('content') for event in tool_results if tool_name is None or event.get('name') == tool_name]!r}",
+            f"results={[event.get('result', event.get('content')) for event in tool_results if tool_name is None or event.get('name') == tool_name]!r}",
         ))
 
     for forbidden in scenario.forbid_tools:
@@ -244,6 +244,7 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
     events: list[dict[str, Any]] = []
     model_inputs: list[str] = []
     original_call = aw.call_asm_llm
+    original_backend = aw.BACKEND
     started = time.monotonic()
 
     def mock_call(prompt: str, max_tokens: int = 512) -> str:
@@ -260,8 +261,11 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
         aw.call_asm_llm = mock_call
     elif backend == "real":
         aw.call_asm_llm = real_call
+    elif backend == "gpu":
+        aw.call_asm_llm = real_call
+        aw.BACKEND = "gpu"
     else:
-        raise ValueError("backend must be 'mock' or 'real'")
+        raise ValueError("backend must be 'mock', 'real', or 'gpu'")
 
     answer = ""
     error = ""
@@ -283,6 +287,7 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
         error = f"{type(e).__name__}: {e}"
     finally:
         aw.call_asm_llm = original_call
+        aw.BACKEND = original_backend
         if old_routing is None:
             os.environ.pop("AGENT_TOOL_ROUTING", None)
         else:
@@ -292,7 +297,9 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
         else:
             os.environ["AGENT_ENABLE_TOOLS"] = old_enabled
 
-    checks = score(scenario, answer, events) if not error else []
+    # Preserve partial evidence (tool calls/results, format retries, loop breaks)
+    # when a scenario fails mid-run; `passed` still requires no error.
+    checks = score(scenario, answer, events)
     elapsed_s = time.monotonic() - started
     llm_time_s = sum(float(event.get("duration_s", 0.0)) for event in events if event.get("kind") == "model_output")
     tool_time_s = sum(float(event.get("duration_s", 0.0)) for event in events if event.get("kind") == "tool_result")
@@ -496,7 +503,8 @@ def _make_builtin_sandbox(root: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Terminal-only agent evaluation harness for agent.wrapper")
     parser.add_argument("scenario_file", nargs="?", type=Path, help="JSON scenario file; omit for built-in mock test")
-    parser.add_argument("--backend", choices=["mock", "real"], default="mock")
+    parser.add_argument("--backend", choices=["mock", "real", "gpu"], default="mock",
+                        help="mock replay, local asm-llm (real), or GPU OpenAI-compatible server (gpu)")
     parser.add_argument("--max-steps", type=int, help="override scenario max_steps")
     parser.add_argument("--max-tokens", type=int, help="override scenario max_tokens")
     parser.add_argument("--root", type=Path, help="sandbox AGENT_ROOT for read_file tests")
@@ -505,8 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.backend == "real" and not args.scenario_file:
-        print("error: real backend needs scenario_file (or run built-in mock without --backend real)", file=sys.stderr)
+    if args.backend in {"real", "gpu"} and not args.scenario_file:
+        print(f"error: {args.backend} backend needs scenario_file (or run built-in mock without --backend real)", file=sys.stderr)
         return 2
 
     old_root = aw.AGENT_ROOT

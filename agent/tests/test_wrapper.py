@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import agent.wrapper as aw
@@ -20,6 +22,12 @@ class ActionTests(unittest.TestCase):
         )
         self.assertEqual(obj, {"action": "final", "answer": "ok"})
 
+    def test_extract_multiple_action_candidates_without_executing(self) -> None:
+        read = {"action": "tool", "name": "read_file", "args": {"path": "README.md"}}
+        final = {"action": "final", "answer": "llm.asm"}
+        candidates = aw.extract_action_candidates(json.dumps(read) + "\n\n" + json.dumps(final))
+        self.assertEqual(candidates, [read, final])
+
     def test_normalize_common_tool_call_shorthands(self) -> None:
         expected = {"action": "tool", "name": "list_files", "args": {"path": "."}}
         shorthand = aw.extract_action('{"action":"list_files","args":{"path":"."}}')
@@ -28,6 +36,20 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(native, expected); aw.validate(native)
         qwen = aw.extract_action('{"name":"list_files","arguments":"{\\"path\\": \\".\\"}"}')
         self.assertEqual(qwen, expected); aw.validate(qwen)
+
+    def test_normalize_numeric_final_answer_to_string(self) -> None:
+        obj = aw.extract_action('{"action":"final","answer":64}')
+        self.assertEqual(obj, {"action": "final", "answer": "64"})
+        aw.validate(obj)
+
+    def test_normalize_observed_read_file_lines_alias(self) -> None:
+        obj = aw.extract_action('{"action":"read_file","args":{"path":"README.md","lines":5}}')
+        self.assertEqual(obj, {
+            "action": "tool",
+            "name": "read_file",
+            "args": {"path": "README.md", "max_lines": 5},
+        })
+        aw.validate(obj)
 
     def test_repair_only_observed_qwen3_closing_bracket_typo(self) -> None:
         obj = aw.extract_action('{"action":"final","answer":"Chào bạn!"]}')
@@ -39,6 +61,15 @@ class ActionTests(unittest.TestCase):
             with self.subTest(malformed=malformed):
                 with self.assertRaises(ValueError):
                     aw.extract_action(malformed)
+
+    def test_repair_truncated_final_json_without_inventing_content(self) -> None:
+        obj = aw.extract_action('{"action":"final","answer":"Chào bạn, đây là câu trả lời bị cắt')
+        self.assertEqual(obj, {"action": "final", "answer": "Chào bạn, đây là câu trả lời bị cắt"})
+        aw.validate(obj)
+        obj = aw.extract_action('{"action":"final","answer":"already closed quote"')
+        self.assertEqual(obj, {"action": "final", "answer": "already closed quote"})
+        with self.assertRaises(ValueError):
+            aw.extract_action('{"action":"tool","name":"read_file","args":{"path":"x"')
 
     def test_repair_invalid_backslash_dot_escape(self) -> None:
         obj = aw.extract_action('{"action":"final","answer":"`\\.env`, `\\.git`, `\\.key`"}')
@@ -900,6 +931,41 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn("loop_detected", kinds)
         self.assertEqual(kinds.count("tool_call"), 1)
 
+    def test_repeated_list_tools_when_only_call_renders_existing_result(self) -> None:
+        repeated = json.dumps({"action": "tool", "name": "list_tools", "args": {}})
+        outputs = iter([repeated, repeated, json.dumps({"action": "final", "answer": "unneeded"})])
+        old_call = aw.call_asm_llm
+        aw.call_asm_llm = lambda _prompt, max_tokens=512: next(outputs)
+        events: list[dict[str, object]] = []
+        try:
+            answer = aw.run_agent(
+                "list tools", max_steps=3, max_tokens=64,
+                on_event=events.append, list_tools_direct=False,
+            )
+        finally:
+            aw.call_asm_llm = old_call
+        self.assertIn("list_tools", answer)
+        self.assertIn("read_file", answer)
+        self.assertIn("search_files", answer)
+        self.assertNotIn("unneeded", answer)
+        self.assertNotIn("loop_detected", [event.get("kind") for event in events])
+
+    def test_vague_final_appends_actual_failed_tool_error(self) -> None:
+        repeated = json.dumps({"action": "tool", "name": "read_file", "args": {"path": "hello.txt"}})
+        outputs = iter([repeated, repeated, json.dumps({"action": "final", "answer": "cannot determine"})])
+        old_call = aw.call_asm_llm
+        old_root = aw.AGENT_ROOT
+        aw.call_asm_llm = lambda _prompt, max_tokens=512: next(outputs)
+        with tempfile.TemporaryDirectory() as tmp:
+            aw.AGENT_ROOT = Path(tmp).resolve()
+            try:
+                answer = aw.run_agent("read hello.txt", max_steps=3)
+            finally:
+                aw.call_asm_llm = old_call
+                aw.AGENT_ROOT = old_root
+        self.assertIn("cannot determine", answer)
+        self.assertIn("file not found", answer)
+
     def test_loop_correction_offers_corrected_call_candidate(self) -> None:
         repeated = json.dumps({"action": "tool", "name": "read_file", "args": {"path": "scenaios.json"}})
         outputs = iter([repeated, repeated, json.dumps({"action": "final", "answer": "ok"})])
@@ -939,6 +1005,187 @@ class AgentLoopTests(unittest.TestCase):
                 aw.run_agent("read hello.txt", max_steps=2)
         finally:
             aw.call_asm_llm = old_call
+
+
+class _ChatHandler(BaseHTTPRequestHandler):
+    payloads: list[dict] = []
+
+    def do_POST(self) -> None:  # noqa: N802 (http.server API)
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        type(self).payloads.append(payload)
+        if payload.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for piece in ('{"action":', '"final","answer":"ok"}'):
+                event = {"choices": [{"delta": {"content": piece}}]}
+                self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
+        body = json.dumps({
+            "choices": [{
+                "message": {"role": "assistant", "content": '{"action":"final","answer":"ok"}'}
+            }]
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+
+class GpuBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ChatHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.old = (
+            aw.BACKEND,
+            aw.OPENAI_BASE_URL,
+            aw.OPENAI_MODEL,
+            aw.OPENAI_CHAT_TEMPLATE_KWARGS,
+        )
+        aw.BACKEND = "gpu"
+        aw.OPENAI_BASE_URL = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+        aw.OPENAI_MODEL = "qwen3"
+        aw.OPENAI_CHAT_TEMPLATE_KWARGS = '{"enable_thinking": false}'
+        _ChatHandler.payloads.clear()
+
+    def tearDown(self) -> None:
+        (
+            aw.BACKEND,
+            aw.OPENAI_BASE_URL,
+            aw.OPENAI_MODEL,
+            aw.OPENAI_CHAT_TEMPLATE_KWARGS,
+        ) = self.old
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_backend_aliases_and_invalid_value(self) -> None:
+        self.assertEqual(aw.active_backend(), "gpu")
+        aw.BACKEND = "llama-server"
+        self.assertEqual(aw.active_backend(), "gpu")
+        aw.BACKEND = "cpu"
+        self.assertEqual(aw.active_backend(), "asm")
+        aw.BACKEND = "bogus"
+        with self.assertRaises(ValueError):
+            aw.active_backend()
+
+    def test_gpu_call_sends_chat_payload_and_returns_content(self) -> None:
+        output = aw.call_asm_llm("hello", max_tokens=16)
+        self.assertEqual(output, '{"action":"final","answer":"ok"}')
+        payload = _ChatHandler.payloads[-1]
+        self.assertFalse(payload["stream"])
+        self.assertEqual(payload["model"], "qwen3")
+        self.assertEqual(payload["max_tokens"], 16)
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "hello"}])
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_gpu_stream_forwards_deltas(self) -> None:
+        chunks: list[str] = []
+        output = aw.call_asm_llm_stream("hello", max_tokens=16, on_chunk=chunks.append)
+        self.assertEqual(output, '{"action":"final","answer":"ok"}')
+        self.assertEqual("".join(chunks), output)
+        self.assertTrue(_ChatHandler.payloads[-1]["stream"])
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_repeated_tool_plus_final_uses_single_appended_final(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "README.md").write_text("# llm.asm\n", encoding="utf-8")
+            read = json.dumps({"action": "tool", "name": "read_file", "args": {"path": "README.md"}})
+            final = json.dumps({"action": "final", "answer": "llm.asm"})
+            prompts: list[str] = []
+            old_root, old_call = aw.AGENT_ROOT, aw.call_asm_llm
+
+            def model(_prompt: str, max_tokens: int = 512) -> str:
+                prompts.append(_prompt)
+                if len(prompts) == 1:
+                    return read
+                if len(prompts) == 2:
+                    return read + "\n\n" + final
+                return final
+
+            aw.AGENT_ROOT = root
+            aw.call_asm_llm = model
+            try:
+                result = aw.run_agent("name project", max_steps=3, max_tokens=64)
+            finally:
+                aw.AGENT_ROOT = old_root
+                aw.call_asm_llm = old_call
+
+            self.assertEqual(result, "llm.asm")
+            self.assertEqual(len(prompts), 2)   # appended final needs no extra model call
+
+    def test_format_retry_recovers_later_valid_action(self) -> None:
+        final = json.dumps({"action": "final", "answer": "ok"})
+        invalid_tool = json.dumps({
+            "action": "tool", "name": "read_file", "args": {"path": "x", "extra": "bad"},
+        })
+        recovered = aw._recover_alternative_action(
+            invalid_tool + "\n" + final,
+            current_key="",
+            seen_keys=[],
+        )
+        self.assertEqual(recovered, {"action": "final", "answer": "ok"})
+
+    def test_identity_questions_do_not_repeat_unverified_model_or_maker_claims(self) -> None:
+        old_call = aw.call_asm_llm
+        aw.call_asm_llm = lambda _prompt, max_tokens=512: json.dumps({
+            "action": "final",
+            "answer": "Made by OpenAI; model Foo; trained by ExampleCorp",
+        })
+        try:
+            answer = aw.run_agent("tên mô hình của bạn là gì", max_steps=1, max_tokens=64)
+        finally:
+            aw.call_asm_llm = old_call
+        self.assertNotIn("OpenAI", answer)
+        self.assertNotIn("Foo", answer)
+        self.assertNotIn("ExampleCorp", answer)
+        self.assertIn("can't share", answer)
+        self.assertIn("AI", answer)
+
+    def test_repository_architecture_question_is_not_identity_question(self) -> None:
+        self.assertFalse(aw._is_identity_question("Phân tích kiến trúc repo và các module"))
+        self.assertFalse(aw._is_identity_question("Explain repository architecture"))
+        self.assertFalse(aw._is_identity_question("8x8 bằng mấy"))
+
+    def test_loop_retry_uses_short_focused_prompt_with_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "README.md").write_text("# llm.asm\nproject name", encoding="utf-8")
+            read = json.dumps({"action": "tool", "name": "read_file", "args": {"path": "README.md"}})
+            final = json.dumps({"action": "final", "answer": "llm.asm"})
+            outputs = [read, read, final]
+            prompts: list[str] = []
+            old_root, old_call = aw.AGENT_ROOT, aw.call_asm_llm
+
+            def model(prompt: str, max_tokens: int = 512) -> str:
+                prompts.append(prompt)
+                return outputs[min(len(prompts) - 1, len(outputs) - 1)]
+
+            aw.AGENT_ROOT = root
+            aw.call_asm_llm = model
+            try:
+                result = aw.run_agent("name project", max_steps=3, max_tokens=64)
+            finally:
+                aw.AGENT_ROOT = old_root
+                aw.call_asm_llm = old_call
+
+            self.assertEqual(result, "llm.asm")
+            retry_prompt = prompts[2]   # after one repeated call + one rendered loop retry
+            self.assertIn("ONE FINAL JSON action", retry_prompt)
+            self.assertIn("No more tools are allowed", retry_prompt)
+            self.assertIn("# llm.asm", retry_prompt)
+            self.assertNotIn("SANDBOX ROOT (prefer relative tool paths", retry_prompt)
 
 
 if __name__ == "__main__":

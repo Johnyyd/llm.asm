@@ -579,6 +579,71 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("1.2s", rendered.replace("\n", ""))
 
 
+class CliUiTests(unittest.TestCase):
+    def test_gpu_banner_shows_backend_server_model_not_asmbin(self) -> None:
+        import contextlib
+        import io
+
+        cli = AgentCli(verbose=False, mode="compact")
+        old = (aw.BACKEND, aw.OPENAI_BASE_URL, aw.OPENAI_MODEL, aw.MODEL)
+        aw.BACKEND = "gpu"
+        aw.OPENAI_BASE_URL = "http://127.0.0.1:8090/v1"
+        aw.OPENAI_MODEL = "server-default"
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.banner()
+            rendered = output.getvalue()
+            self.assertIn("backend : gpu", rendered)
+            self.assertIn("server  : http://127.0.0.1:8090/v1", rendered)
+            self.assertIn("model   : server-default", rendered)
+            self.assertNotIn(aw.MODEL.name, rendered)
+            self.assertIn("/backend", rendered)
+            self.assertIn("output  : compact", rendered)
+        finally:
+            aw.BACKEND, aw.OPENAI_BASE_URL, aw.OPENAI_MODEL, aw.MODEL = old
+
+    def test_gpu_status_hides_cpu_only_checks(self) -> None:
+        import contextlib
+        import io
+
+        cli = AgentCli(verbose=False)
+        old_backend = aw.BACKEND
+        aw.BACKEND = "gpu"
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.print_status()
+            rendered = output.getvalue()
+            self.assertIn("backend = gpu", rendered)
+            self.assertIn("gpu_url", rendered)
+            self.assertNotIn("asm_llm", rendered)
+            self.assertNotIn("timeout_est_s", rendered)
+            self.assertNotIn("model = /", rendered)
+        finally:
+            aw.BACKEND = old_backend
+
+    def test_model_command_is_backend_aware(self) -> None:
+        import contextlib
+        import io
+
+        cli = AgentCli(verbose=False)
+        old_backend = aw.BACKEND
+        aw.BACKEND = "gpu"
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.handle_slash("/model")
+                cli.handle_slash("/model foo.asmbin")
+            rendered = output.getvalue()
+            self.assertIn("model is loaded by GPU server", rendered)
+            self.assertIn("not an `.asmbin` file.", rendered)
+            self.assertIn("GPU server", rendered)
+            self.assertIn("`/model PATH` requires backend asm", rendered)
+        finally:
+            aw.BACKEND = old_backend
+
+
 class RunTurnTests(unittest.TestCase):
     def test_session_and_tool_events(self) -> None:
         calls: list[str] = []

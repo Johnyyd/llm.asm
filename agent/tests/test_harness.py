@@ -52,6 +52,28 @@ class HarnessTests(unittest.TestCase):
                 aw.AGENT_ROOT = old_root
         self.assertTrue(result.passed, result)
 
+    def test_gpu_switches_and_restores_backend(self) -> None:
+        final = json.dumps({"action": "final", "answer": "ok"})
+        calls: list[str] = []
+        original_call = aw.call_asm_llm
+        original_backend = aw.BACKEND
+
+        def fake(_prompt: str, max_tokens: int = 512) -> str:
+            calls.append(aw.BACKEND)
+            return final
+
+        aw.call_asm_llm = fake
+        aw.BACKEND = "asm"
+        try:
+            result = run_scenario(Scenario(id="gpu", prompt="x", max_steps=1), backend="gpu")
+            self.assertTrue(result.passed, result)
+            self.assertEqual(calls, ["gpu"])
+            self.assertEqual(aw.BACKEND, "asm")
+            self.assertIs(aw.call_asm_llm, fake)
+        finally:
+            aw.call_asm_llm = original_call
+            aw.BACKEND = original_backend
+
     def test_expect_tool_ok(self) -> None:
         scenario = Scenario(id="ok", prompt="x", expect_tool="read_file", expect_tool_ok=True)
         events = [{
@@ -137,6 +159,48 @@ class HarnessTests(unittest.TestCase):
         ))
         self.assertTrue(result.passed, result)
         self.assertEqual(result.answer, "ok")
+
+    def test_partial_checks_kept_on_error(self) -> None:
+        original_run_agent = aw.run_agent
+        original_call = aw.call_asm_llm
+        original_backend = aw.BACKEND
+
+        def fail_after_tool_result(
+            _user_request: str,
+            *,
+            max_steps: int = 4,
+            max_tokens: int = 512,
+            history: list[dict] | None = None,
+            on_event: object | None = None,
+            **_kwargs: object,
+        ) -> str:
+            emit = on_event if callable(on_event) else lambda _event: None
+            emit({"kind": "tool_call", "name": "read_file", "args": {"path": "README.md"}})
+            emit({"kind": "tool_result", "name": "read_file", "result": {"ok": True, "content": "# llm.asm"}})
+            raise RuntimeError("stop after partial progress")
+
+        aw.run_agent = fail_after_tool_result  # type: ignore[assignment]
+        try:
+            result = run_scenario(Scenario(
+                id="partial",
+                prompt="x",
+                expect_tool="read_file",
+                expect_tool_args={"path": "README.md"},
+                expect_tool_ok=True,
+                max_steps=2,
+            ), backend="gpu")
+        finally:
+            aw.run_agent = original_run_agent
+            aw.call_asm_llm = original_call
+            aw.BACKEND = original_backend
+
+        checks = {check.name: check for check in result.checks}
+        self.assertTrue(checks["expected_tool"].passed, checks["expected_tool"].detail)
+        self.assertTrue(checks["expected_tool_args"].passed, checks["expected_tool_args"].detail)
+        self.assertTrue(checks["expected_tool_ok"].passed, checks["expected_tool_ok"].detail)
+        self.assertIn("'ok': True", checks["expected_tool_ok"].detail)
+        self.assertFalse(result.passed)
+        self.assertIn("stop after partial progress", result.error)
 
     def test_builtin_suite_passes_offline(self) -> None:
         old_root = aw.AGENT_ROOT
