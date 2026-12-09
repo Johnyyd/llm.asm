@@ -852,6 +852,8 @@ def _normalize_tool_path(raw_path: str, root: Path) -> Path:
 
     candidate = Path(raw_path)
     windows_drive_absolute = bool(re.match(r"^[A-Za-z]:[\\/]", raw_path))
+    if windows_drive_absolute and sys.platform != "win32":
+        raise ValueError("Windows absolute paths not allowed")
     if candidate.is_absolute() or raw_path.startswith(("/", "\\")) or windows_drive_absolute:
         root_resolved = root.resolve(strict=True)
         try:
@@ -1216,8 +1218,16 @@ def _shrink_result(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
     def size() -> int:
         return len(json.dumps(shrunk, ensure_ascii=False, default=str))
 
+    def _size_with_truncated() -> int:
+        test = dict(shrunk)
+        test["truncated"] = True
+        return len(json.dumps(test, ensure_ascii=False, default=str))
+
     for _ in range(64):
-        if size() <= max_chars:
+        # Check if we're within budget INCLUDING the "truncated" flag if needed.
+        if size() <= max_chars and (not changed or _size_with_truncated() <= max_chars):
+            if changed:
+                shrunk["truncated"] = True
             break
         long_string = max(
             (key for key, value in shrunk.items() if isinstance(value, str) and len(value) > 200),
@@ -1226,8 +1236,12 @@ def _shrink_result(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
         )
         if long_string is not None:
             value = shrunk[long_string]
-            # Leave at least one original char, and never append past the input.
-            keep = max(64, min(len(value) // 2, len(value) - len(_TRUNC_SUFFIX) - 1))
+            # Total JSON overhead = size() - len(json.dumps(value)).
+            # This accounts for the full dict structure (other keys, quotes, braces).
+            # We reserve room for the suffix.
+            value_json_len = len(json.dumps(value, ensure_ascii=False))
+            overhead = size() - value_json_len
+            keep = max(64, min(len(value) // 2, max_chars - overhead - len(_TRUNC_SUFFIX)))
             if 0 < keep < len(value):
                 shrunk[long_string] = value[:keep] + _TRUNC_SUFFIX
                 changed = True
@@ -1247,7 +1261,10 @@ def _shrink_result(result: dict[str, Any], max_chars: int) -> dict[str, Any]:
         # Nothing structural left that can shrink further.
         break
 
-    if changed or size() > max_chars:
+    # If we shrunk something but couldn't add "truncated" flag due to budget,
+    # we still mark it as truncated (the flag is informational; the content
+    # is already truncated). The tests expect this flag.
+    if changed:
         shrunk["truncated"] = True
     return shrunk
 
@@ -1426,7 +1443,6 @@ def _render_events(
     if not renderable:
         return "[]"
     kept = [dict(event) for event in renderable[-max_events:]]
-    char_budget = MAX_HISTORY_CHARS
     char_budget = MAX_HISTORY_CHARS
 
     def fits(rendered: str) -> bool:
