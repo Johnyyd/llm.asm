@@ -26,9 +26,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import agent.env_file  # noqa: F401  (loads agent/.env; real shell env wins)
 
@@ -284,6 +285,110 @@ def call_asm_llm(prompt: str, max_tokens: int = 512) -> str:
         stderr = (e.stderr or "")[-4_000:]
         raise RuntimeError(f"asm-llm failed (exit {e.returncode}): {stderr}") from e
     return proc.stdout
+
+def call_asm_llm_stream(
+    prompt: str,
+    max_tokens: int = 512,
+    on_chunk: Callable[[str], None] | None = None,
+) -> str:
+    """Stateless streaming call; return full output while forwarding stdout chunks.
+
+    ``call_asm_llm`` remains the simple protocol API. This variant starts the
+    same local ``asm-llm`` command with ``Popen``; stdout is forwarded as it
+    arrives, stderr is drained concurrently, timeout/output/error handling match
+    the non-streaming call. No shell is used.
+    """
+    prompt_tokens = estimate_tokens(prompt)
+    max_tokens = max(1, max_tokens)
+    total_needed = prompt_tokens + max_tokens + CONTEXT_SAFETY_TOKENS
+    if total_needed > CTX:
+        raise PromptBudgetError(
+            f"prompt needs ~{prompt_tokens} tokens + {max_tokens} output + "
+            f"{CONTEXT_SAFETY_TOKENS} safety = ~{total_needed} tokens, "
+            f"but ASM_CTX={CTX}; "
+            "asm-llm would silently truncate the end (the user request) or "
+            "cut generated output. Raise ASM_CTX or `--ctx` (e.g. 2048/4096), "
+            "lower max_tokens, or shorten the request/history."
+        )
+    cmd = [
+        str(ASM_LLM),
+        "-m", str(MODEL),
+        "-p", prompt,
+        "-n", str(max_tokens),
+        "-t", str(THREADS),
+        "-c", str(CTX),
+    ]
+    timeout = estimate_timeout_s(prompt_tokens, max_tokens)
+    proc = subprocess.Popen(
+        cmd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=1,
+    )
+    output_parts: list[str] = []
+    stderr_parts: list[str] = []
+    timed_out = False
+
+    def drain_stderr() -> None:
+        try:
+            if proc.stderr is not None:
+                stderr_parts.append(proc.stderr.read())
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    def kill_after_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, kill_after_timeout)
+    timer.start()
+    try:
+        if proc.stdout is not None:
+            while True:
+                chunk = proc.stdout.read(1)
+                if not chunk:
+                    break
+                output_parts.append(chunk)
+                if on_chunk is not None:
+                    on_chunk(chunk)
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        stderr_thread.join(timeout=1.0)
+
+    if timed_out:
+        raise RuntimeError(f"asm-llm timeout after {timeout}s")
+    if returncode != 0:
+        stderr = "".join(stderr_parts)[-4_000:]
+        raise RuntimeError(f"asm-llm failed (exit {returncode}): {stderr}")
+    return "".join(output_parts)
 
 # ----------------------------- Action parsing --------------------------------
 
@@ -1499,6 +1604,7 @@ def run_agent(
     history: list[dict[str, Any]] | None = None,
     on_event: Any | None = None,
     list_tools_direct: bool = True,
+    stream_output: bool = False,
 ) -> str:
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
@@ -1511,6 +1617,13 @@ def run_agent(
     def emit(kind: str, **payload: Any) -> None:
         if on_event is not None:
             on_event({"kind": kind, **payload})
+
+    def call_model(prompt: str, *, step: int, tools: bool) -> str:
+        if not stream_output:
+            return call_asm_llm(prompt, max_tokens=max_tokens)
+        def forward_chunk(chunk: str) -> None:
+            emit("model_output_chunk", output=chunk, step=step, tools=tools)
+        return call_asm_llm_stream(prompt, max_tokens=max_tokens, on_chunk=forward_chunk)
 
     routing_mode = os.environ.get("AGENT_TOOL_ROUTING", "auto").strip().lower()
     tools_disabled = os.environ.get("AGENT_ENABLE_TOOLS", "1").strip().lower() in {"0", "false", "no", "off"}
@@ -1536,7 +1649,7 @@ def run_agent(
         )
         emit("model_call", step=0, prompt=prompt, tools=False, route="simple_chat")
         call_started = time.monotonic()
-        raw = call_asm_llm(prompt, max_tokens=max_tokens)
+        raw = call_model(prompt, step=0, tools=False)
         call_duration = time.monotonic() - call_started
         emit("model_output", step=0, output=raw, duration_s=call_duration, tools=False)
         answer = _clean_chat_answer(raw)
@@ -1560,7 +1673,7 @@ def run_agent(
         )
         emit("model_call", step=step, prompt=prompt)
         call_started = time.monotonic()
-        raw = call_asm_llm(prompt, max_tokens=max_tokens)
+        raw = call_model(prompt, step=step, tools=True)
         call_duration = time.monotonic() - call_started
         emit("model_output", step=step, output=raw, duration_s=call_duration)
 

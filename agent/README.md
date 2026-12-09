@@ -133,7 +133,7 @@ AGENT_ENABLE_TOOLS=0         # same no-tools mode; overrides auto/always
 
 Host `AGENT_*` output-size limits are separate from terminal responsive wrapping.
 
-Interactive slash commands: `/help`, `/clear`, `/reset`, `/new`, `/status`, `/model`, `/root`, `/pwd`, `/tools`, `/max-steps`, `/steps`, `/max-tokens`, `/tokens`, `/ctx`, `/context`, `/threads`, `/mode`, `/trace`, `/verbose`, `/quiet`, `/compact`, `/last`, `/history`, `/events`, `/memory`, `/harness`, `/eval`, `/theme`, `/color`, `/routing`, `/quit`, `/exit`, `/q`.
+Interactive slash commands: `/help`, `/clear`, `/reset`, `/new`, `/status`, `/model`, `/root`, `/pwd`, `/tools`, `/max-steps`, `/steps`, `/max-tokens`, `/tokens`, `/ctx`, `/context`, `/threads`, `/mode`, `/trace`, `/verbose`, `/quiet`, `/compact`, `/last`, `/history`, `/events`, `/memory`, `/fullscreen`, `/tui`, `/harness`, `/eval`, `/theme`, `/color`, `/routing`, `/quit`, `/exit`, `/q`.
 No shell execution, no `!`, no editing.
 
 ### Transcript layout
@@ -168,6 +168,8 @@ Each turn is rendered as a short Claude Code-style transcript:
 - **Up/Down** recalls in-memory input history; **Ctrl+D** on empty exits; **Ctrl+C** cancels; **Enter** submits.
 - Prompt tag shows `[chat]` / `[agent]`.
 - Footer shows chat/agent, output mode, model, `ctx~prompt/reserved`, ctx length, elapsed, `AGENT_ROOT`, git branch; `NO_COLOR`, ASCII, narrow terminals still render.
+- **`/fullscreen`** / **`/tui`** opens optional curses full-screen transcript with mode header, scrolling (`PgUp` / `PgDn`), keybindings, slash commands, tool rendering, Shift+Tab; `/quit` / `Ctrl+D` returns. CLI `--fullscreen`.
+- `/fullscreen` remains read-only; no new tools.
 
 `/clear` starts a fresh CLI session: it drops the LLM context/tool history, clears the readline + in-memory input history, removes the saved session memory file, wipes the screen/scrollback, and repaints the banner (`/reset` and `/new` are aliases). `/clear screen` only repaints the screen/banner while keeping the conversation; `/clear history` clears the context + input cache and saved memory. `/memory clear`, `/memory on`, `/memory off`, `/memory`, and `/clear history`-style resets manage long-term memory without clearing your screen.
 
@@ -215,7 +217,9 @@ Saved sessions are bounded (latest 400 events), restored on startup, saved after
 
 CLI args: `--mode final|compact|verbose`, `--trace`, `--quiet`, `--no-trace`. `AGENT_UI_MODE` sets default.
 
-**Compact rendering:** `read_file`, `list_files`, `search_files`, `list_tools` results are summarized; `did_you_mean`, `ok=false`, `truncated`, `has_more_lines`, `observation_truncated`, retry messages, repeated-call correction hints, and `did_you_mean` correction hints remain visible. Full JSON requires `/trace`. **Answer output preserves fenced code blocks**; headings, bullets, `**bold**`, `` `inline code` ``, and simple `| tables |`. TTY spinner + elapsed time; ASCII/Unicode + `NO_COLOR` fallbacks.
+**Compact rendering:** `read_file`, `list_files`, `search_files`, `list_tools` results are summarized; `did_you_mean`, `ok=false`, `truncated`, `has_more_lines`, `observation_truncated`, retry messages, repeated-call correction hints, and `did_you_mean` correction hints remain visible. Full JSON requires `/trace`. **Answer output preserves fenced code blocks**; headings, bullets, `**bold**`, `` `inline code` ``, nested `\|` / inline-code table pipes, `| tables |`, basic code-block syntax highlighting. TTY spinner + elapsed time; ASCII/Unicode + `NO_COLOR` fallbacks.
+
+**Streaming:** `/mode verbose` (`/trace`) forwards local `asm-llm` stdout chunks as `model_output_chunk`, prints a `[model output stream]`, then `[model output stream complete]`; it does not duplicate full pretty JSON. `final`, `compact`, chat mode remain concise. `agent.wrapper.call_asm_llm_stream` returns full output + forwards chunks; `run_agent(stream_output=True)`.
 
 **Reliability details:** failed or cancelled turns roll back partial events from that turn; earlier history is kept; `/clear` resets. `/ctx` requires at least 32 (a ~1.5k-token system prompt needs `ASM_CTX=8192`). `[context]` lines appear when history had to trim; `truncated` marks truncated tool output. `/status` shows `mode`, `tools`, `routing`, `timeout_s`/`timeout_est_s`, `prompt_budget_tokens`, `system_tokens_est`, `max_history_chars`, and `max_obs_chars`.
 
@@ -297,4 +301,4 @@ python3 -m unittest agent.tests.test_wrapper agent.tests.test_cli agent.tests.te
 All tests are terminal-only; mocks don't require a Qwen model.
 
 ## Limits
-No native `asm-llm` tool calling; no output-schema grammar in `asm-llm`; output validation + retry is host-side. No streaming, no persistent KV, no concurrent shared `asm-llm`, no arbitrary tools/shell/edit, no human approval. Long-term session memory is local disk only, per `AGENT_ROOT`, bounded, optional (`AGENT_MEMORY=0`), not cross-device. Context trimming is estimate-based (no host tokenizer); `PromptBudgetError` is a hard stop rather than silent truncation. Human/model output, `read_file`, `list_files`, and `search_files` output are untrusted. Real Qwen3 tool reliability + speed are model/hardware-bound. `CONTRIBUTING`: ship external/fork; not merge heavy wrappers into `llm.asm` `main`.
+No native `asm-llm` tool calling; no output-schema grammar in `asm-llm`; output validation + retry is host-side. Streaming is per local model call, not persistent KV streaming across calls; no concurrent shared `asm-llm`, no arbitrary tools/shell/edit, no human approval. Long-term session memory is local disk only, per `AGENT_ROOT`, bounded, optional (`AGENT_MEMORY=0`), not cross-device. Context trimming is estimate-based (no host tokenizer); `PromptBudgetError` is a hard stop rather than silent truncation. Human/model output, `read_file`, `list_files`, and `search_files` output are untrusted. Real Qwen3 tool reliability + speed are model/hardware-bound. `CONTRIBUTING`: ship external/fork; not merge heavy wrappers into `llm.asm` `main`.

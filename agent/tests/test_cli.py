@@ -248,6 +248,21 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("file not found", failed)
         self.assertIn("scenarios.json", failed)
 
+    def test_verbose_streaming_model_output_avoids_duplicate_final(self) -> None:
+        cli = AgentCli(verbose=True, mode="verbose")
+        self.render_event(cli, {"kind": "model_call", "step": 0})
+        rendered = "".join([
+            self.render_event(cli, {"kind": "model_output_chunk", "output": '{"action":'}),
+            self.render_event(cli, {"kind": "model_output_chunk", "output": '"final"}'}),
+            self.render_event(cli, {
+                "kind": "model_output", "output": '{"action":"final","answer":"ok"}', "duration_s": 1.0,
+            }),
+        ])
+        self.assertIn("[model output stream]", rendered)
+        self.assertIn('{"action":"final"}', rendered)
+        self.assertIn("[model output stream complete]", rendered)
+        self.assertNotIn('"answer": "ok"', rendered)
+
     def test_verbose_pretty_model_output_and_final(self) -> None:
         cli = AgentCli(verbose=True, mode="verbose")
         rendered = self.render_event(cli, {
@@ -505,6 +520,27 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("scenarios.json", rendered)
         bullet = "•" if "•" in rendered else "-"
         self.assertIn(bullet + " dùng", rendered)
+
+    def test_split_table_row_supports_escaped_and_inline_pipes(self) -> None:
+        from agent.cli import _split_table_row
+        self.assertEqual(_split_table_row("| a\\|b | c |"), ["a|b", "c"])
+        self.assertEqual(_split_table_row("| `x|y` | z |"), ["`x|y`", "z"])
+
+    def test_syntax_highlight_basic_tokens_when_color_enabled(self) -> None:
+        import agent.cli as cli
+
+        old_color = cli.color_enabled
+        cli.color_enabled = lambda: True
+        try:
+            rendered = cli._syntax_highlight('def f():\n    return "x"  # ok\n    value = 42', "python")
+        finally:
+            cli.color_enabled = old_color
+        self.assertIn("\x1b[", rendered)
+        self.assertIn("def", rendered)
+        self.assertIn("return", rendered)
+        self.assertIn('"x"', rendered)
+        self.assertIn("42", rendered)
+        self.assertIn("# ok", rendered)
 
     def test_print_answer_renders_tables(self) -> None:
         import contextlib

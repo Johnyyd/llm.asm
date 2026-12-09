@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
 
 import agent.wrapper as aw
 
-VERSION = "1.8"
+VERSION = "1.9"
 
 HELP = r"""
 asm-llm Agent — CLI kiểu Claude Code (host-side wrapper cho llm.asm)
@@ -69,6 +69,7 @@ Slash commands:
   /compact                 Mode compact (mặc định): tool summary, ẩn raw output
   /mode [MODE]             Xem/đặt final|compact|verbose
   /last                    In lại answer trước, không gọi LLM
+  /fullscreen  /tui        Mở full-screen curses transcript; quay lại với /quit hoặc Ctrl+D
   /history [N]             In N lượt gần nhất trong session (mặc định 6)
   /memory                  Xem long-term memory file + status; /memory clear|on|off
   /events [FILTER]         In event kinds + counts
@@ -560,13 +561,92 @@ def _inline_markdown(line: str) -> str:
     return "".join(out)
 
 
+def _syntax_highlight(code: str, language: str = "") -> str:
+    """Small dependency-free syntax highlighter for fenced answer blocks."""
+    if not color_enabled() or not code.strip():
+        return code
+    lang = language.strip().lower().split(",", 1)[0]
+    keywords = {
+        "and", "as", "async", "await", "break", "case", "class", "const", "continue", "def",
+        "del", "do", "elif", "else", "enum", "except", "export", "extends", "false", "fi",
+        "for", "from", "function", "if", "impl", "import", "in", "is", "lambda", "let",
+        "match", "new", "none", "not", "null", "or", "pass", "private", "protected", "pub",
+        "public", "raise", "return", "select", "static", "struct", "super", "switch", "this",
+        "throw", "trait", "true", "try", "type", "use", "var", "void", "while", "with", "yield",
+    }
+    if lang in {"json", "jsonc"}:
+        keywords = {"true", "false", "null"}
+    elif lang in {"sh", "shell", "bash", "zsh", "console"}:
+        keywords = {"if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac", "in", "function"}
+    elif lang in {"sql"}:
+        keywords = {"select", "from", "where", "insert", "update", "delete", "join", "left", "right", "inner", "outer", "on", "and", "or", "not", "null", "create", "table", "alter", "drop", "limit", "order", "by", "group"}
+
+    token_re = re.compile(
+        r"(?P<comment>/\*.*?\*/|//.*|#.*|--.*)"
+        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
+        r"|(?P<number>\b\d+(?:\.\d+)?\b)"
+        r"|(?P<word>\b[A-Za-z_]+\b)",
+        re.DOTALL,
+    )
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        kind = match.lastgroup
+        if kind == "comment":
+            return paint(token, color=_tone("muted", "bright_black"), dim=True)
+        if kind == "string":
+            return paint(token, color=_tone("success", "green"))
+        if kind == "number":
+            return paint(token, color=_tone("warning", "yellow"))
+        if kind == "word" and token.lower() in keywords:
+            return paint(token, color=_accent(), bold=True)
+        return token
+
+    return token_re.sub(replace, code)
+
+
 def _split_table_row(line: str) -> list[str]:
+    """Split a pipe row; support escaped `\|`, `\\|`, and pipes inside `code`."""
     body = line.strip()
     if body.startswith("|"):
         body = body[1:]
     if body.endswith("|"):
-        body = body[:-1]
-    return [cell.strip() for cell in body.split("|")]
+        slash_count = 0
+        cursor = len(body) - 2
+        while cursor >= 0 and body[cursor] == "\\":
+            slash_count += 1
+            cursor -= 1
+        if slash_count % 2 == 0:
+            body = body[:-1]
+    cells: list[str] = []
+    current: list[str] = []
+    in_code = False
+    escaped = False
+    for char in body:
+        if escaped:
+            if char == "|":
+                current.append("|")
+            else:
+                current.append("\\")
+                current.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == "`":
+            in_code = not in_code
+            current.append(char)
+            continue
+        if char == "|" and not in_code:
+            cells.append("".join(current).strip())
+            current = []
+            continue
+        current.append(char)
+    if escaped:
+        current.append("\\")
+    cells.append("".join(current).strip())
+    return cells
 
 
 def _is_table_separator(line: str) -> bool:
@@ -616,16 +696,22 @@ def print_answer(text: Any) -> None:
     width = _terminal_width() - 1
     lines = str(text).splitlines() or [""]
     in_code = False
+    code_language = ""
     index = 0
     while index < len(lines):
         line = lines[index]
         if line.lstrip().startswith("```"):
             print(line, flush=True)
+            if in_code:
+                code_language = ""
+            else:
+                fence = line.strip()[3:].strip()
+                code_language = fence.split(None, 1)[0].strip("{}.") if fence else ""
             in_code = not in_code
             index += 1
             continue
         if in_code:
-            print(line, flush=True)
+            print(_syntax_highlight(line, code_language), flush=True)
             index += 1
         elif not line.strip():
             print()
@@ -653,7 +739,7 @@ SLASH_COMMANDS = sorted({
     "/help", "/clear", "/reset", "/new", "/status", "/model", "/root", "/pwd", "/tools",
     "/max-steps", "/steps", "/max-tokens", "/tokens", "/ctx", "/context", "/threads",
     "/mode", "/trace", "/verbose", "/quiet", "/compact", "/last", "/history", "/memory",
-    "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/quit", "/exit", "/q",
+    "/fullscreen", "/tui", "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/quit", "/exit", "/q",
 })
 
 def _git_branch(root: Path) -> str | None:
@@ -726,6 +812,7 @@ class AgentCli:
         self._agent_max_tokens: int | None = None
         self._input_history: list[str] = []
         self._last_context: dict[str, Any] | None = None
+        self._streaming_model_output = False
         self.memory_path: Path | None = None
 
     @property
@@ -817,14 +904,33 @@ class AgentCli:
             self._spinner_stop()
 
         if kind == "model_call":
+            self._streaming_model_output = False
             spinner_start("Thinking")
+        elif kind == "model_output_chunk":
+            spinner_stop()
+            if mode == "verbose":
+                if not self._streaming_model_output:
+                    print()
+                    print(paint("[model output stream]", color=muted, bold=True))
+                    self._streaming_model_output = True
+                chunk = str(event.get("output", ""))
+                print(chunk, end="", flush=True)
         elif kind == "model_output":
             spinner_stop()
             if mode == "verbose":
                 duration = event.get("duration_s")
                 suffix = f" ({float(duration):.3f}s)" if isinstance(duration, (int, float)) else ""
                 output = str(event.get("output", ""))
-                print_wrapped("[model output]" + suffix + " " + _pretty_model_output(output), color=muted, dim=True)
+                if self._streaming_model_output:
+                    print()
+                    print_wrapped(
+                        "[model output stream complete]" + suffix,
+                        color=muted,
+                        dim=True,
+                    )
+                else:
+                    print_wrapped("[model output]" + suffix + " " + _pretty_model_output(output), color=muted, dim=True)
+                self._streaming_model_output = False
             elif mode == "compact":
                 # Persistent reasoning marker so the turn still shows that the
                 # LM ran after the spinner clears (raw JSON stays verbose-only).
@@ -929,6 +1035,7 @@ class AgentCli:
         self._saw_list_tools = False
         self._saw_other_tools = False
         self._last_context = None
+        self._streaming_model_output = False
         try:
             from agent import memory
             memory.clear_session(self.memory_path)
@@ -985,6 +1092,7 @@ class AgentCli:
         self._saw_list_tools = False
         self._saw_other_tools = False
         self._last_context = None
+        self._streaming_model_output = False
         started = time.monotonic()
         print()
         print(paint(_rule(), color=_tone("muted", "bright_black"), dim=True))
@@ -998,6 +1106,7 @@ class AgentCli:
                 history=self.session,
                 on_event=self.print_event,
                 list_tools_direct=False,
+                stream_output=self.verbose,
             )
         except KeyboardInterrupt:
             self._spinner_stop()
@@ -1078,6 +1187,14 @@ class AgentCli:
         command = command.lower()
         rest = rest.strip()
 
+        if command in {"fullscreen", "tui"}:
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                print("error: /fullscreen requires an interactive TTY")
+            else:
+                from agent.fullscreen import run_fullscreen
+                run_fullscreen(self)
+                print(paint("returned from fullscreen", color=_tone("muted", "bright_black"), dim=True))
+            return False
         if command in {"quit", "exit", "q"}:
             return True
         if command in {"help", "h", "?"}:
@@ -1521,6 +1638,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("request", nargs="*", help="one-shot request; omit for interactive REPL")
     parser.add_argument("-i", "--interactive", action="store_true", help="force interactive mode")
+    parser.add_argument("--fullscreen", action="store_true", help="open full-screen curses UI instead of inline REPL")
     parser.add_argument("--max-steps", type=int, default=int(os.environ.get("AGENT_MAX_STEPS", "4")))
     parser.add_argument("--max-tokens", type=int, default=int(os.environ.get("AGENT_MAX_TOKENS", "512")))
     parser.add_argument("--model", type=str, help="Qwen3 `.asmbin` model path; sets ASM_MODEL for this run")
@@ -1588,7 +1706,11 @@ def main(argv: list[str] | None = None) -> int:
         cli.run_turn(request)
         return 0
     if args.interactive or sys.stdin.isatty():
-        cli.repl()
+        if args.fullscreen:
+            from agent.fullscreen import run_fullscreen
+            run_fullscreen(cli)
+        else:
+            cli.repl()
         return 0
 
     # Non-TTY with no request: read one request from stdin, like CLI agents often do.
@@ -1599,7 +1721,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cli.run_turn(piped)
     else:
-        cli.repl()
+        if args.fullscreen:
+            from agent.fullscreen import run_fullscreen
+            run_fullscreen(cli)
+        else:
+            cli.repl()
     return 0
 
 
