@@ -587,7 +587,7 @@ class CliUiTests(unittest.TestCase):
         self.assertNotIn("asm-llm", rendered)
         self.assertNotIn("[agent]>", rendered)
 
-    def test_banner_box_is_compact_on_wide_terminals(self) -> None:
+    def test_banner_header_is_compact_without_full_width_box(self) -> None:
         import contextlib
         import io
 
@@ -598,9 +598,11 @@ class CliUiTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 AgentCli(verbose=False, mode="compact").banner()
             rendered = output.getvalue()
-            first_line = rendered.splitlines()[0]
-            self.assertGreater(len(first_line), 32)
-            self.assertLessEqual(len(first_line), 76)
+            self.assertIn("asm-llm Agent", rendered)
+            self.assertNotIn("╭", rendered)
+            self.assertNotIn("│", rendered)
+            self.assertNotIn("╰", rendered)
+            self.assertNotIn("╮", rendered)
         finally:
             if old_columns is None:
                 os.environ.pop("COLUMNS", None)

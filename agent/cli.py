@@ -254,6 +254,17 @@ def _muted(text: str) -> str:
     return paint(text, color=_tone("muted", "bright_black"), dim=True)
 
 
+def _print_two_columns(left: str, right: str) -> None:
+    """Print muted left/right footer columns when terminal width permits."""
+    width = _terminal_width()
+    padding = width - len(left) - len(right) - 1
+    if padding >= 4:
+        print(_muted(left + (" " * padding) + right), flush=True)
+        return
+    print_wrapped(left, color=_tone("muted", "bright_black"), dim=True)
+    print_wrapped(right, color=_tone("muted", "bright_black"), dim=True)
+
+
 def _readline_quote(text: str) -> str:
     if not color_enabled():
         return text
@@ -1178,7 +1189,6 @@ class AgentCli:
             print("  " + paint(line, color=color), flush=True)
 
     def _footer(self, elapsed_s: float) -> None:
-        muted = _tone("muted", "bright_black")
         context = self._last_context or {}
         try:
             prompt_est = int(context.get("prompt_tokens_est", 0))
@@ -1203,7 +1213,9 @@ class AgentCli:
             location,
         ]
         separator = " · " if _unicode() else " | "
-        print_wrapped(separator.join(parts), color=muted, dim=True)
+        left = separator.join(parts)
+        right = separator.join(["shift+tab", "/help", "/model", "/backend"])
+        _print_two_columns(left, right)
 
     # ------------------------------ slash commands ---------------------------
 
@@ -1590,32 +1602,19 @@ class AgentCli:
         title = f"asm-llm Agent v{VERSION}"
         subtitle = "read-only tools · chat↔agent · session memory"
 
+        print()
         if width < 52:
             print(paint(title, color=accent, bold=True))
             print_wrapped(subtitle, width=width, color=_tone("muted", "bright_black"), dim=True)
+        elif unicode:
+            logo = [" ▐▛███▛█", "▝▜██████▀", " ▝▝   ▝▝"]
+            print(paint(logo[0], color=accent) + "   " + paint(title, color=accent, bold=True))
+            print(paint(logo[1], color=accent) + "  " + _muted(subtitle))
+            print(paint(logo[2], color=accent) + "  " + _muted("Claude Code-style terminal agent"))
         else:
-            box_width = max(32, min(width, 76))
-            inner = box_width - 4
-            horizontal = "─" if unicode else "-"
-            side = "│" if unicode else "|"
-            top_left, top_right, bottom_left, bottom_right = ("╭","╮","╰","╯") if unicode else ("+","+","+","+")
-
-            def box_rows(content: str, style: str = "plain") -> None:
-                visible_lines = wrap_terminal(content, width=inner).splitlines() or [""]
-                for line in visible_lines:
-                    if style == "title":
-                        rendered = paint(line, color=accent, bold=True)
-                    elif style == "muted":
-                        rendered = _muted(line)
-                    else:
-                        rendered = line
-                    padding = " " * max(0, inner - len(line))
-                    print(paint(side, color=accent) + " " + rendered + padding + " " + paint(side, color=accent))
-
-            print(paint(top_left + horizontal * (inner + 2) + top_right, color=accent))
-            box_rows(title, "title")
-            box_rows(subtitle, "muted")
-            print(paint(bottom_left + horizontal * (inner + 2) + bottom_right, color=accent))
+            print(paint(title, color=accent, bold=True))
+            print_wrapped(subtitle, width=width, color=_tone("muted", "bright_black"), dim=True)
+            print_wrapped("Claude Code-style terminal agent", width=width, color=_tone("muted", "bright_black"), dim=True)
 
         backend = aw.active_backend()
         print_wrapped("backend : " + backend, width=width)
@@ -1660,6 +1659,7 @@ class AgentCli:
         else:
             print(paint("[gpu]", color=_tone("success", "green")) + f" OpenAI-compatible server → {aw.OPENAI_BASE_URL}; server must be running.")
         print()
+
 
     def repl(self) -> None:
         self.banner()
