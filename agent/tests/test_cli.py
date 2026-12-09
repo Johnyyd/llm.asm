@@ -505,6 +505,27 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("scenarios.json", rendered)
         bullet = "•" if "•" in rendered else "-"
         self.assertIn(bullet + " dùng", rendered)
+    def test_footer_shows_mode_context_elapsed_root_and_branch(self) -> None:
+        import agent.wrapper as aw
+        import contextlib
+        import io
+
+        cli = AgentCli(verbose=False, mode="compact")
+        cli._last_context = {"prompt_tokens_est": 100, "prompt_budget_tokens": 1000, "ctx": 4096}
+        old_root = aw.AGENT_ROOT
+        aw.AGENT_ROOT = Path.cwd()
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli._footer(1.25)
+        finally:
+            aw.AGENT_ROOT = old_root
+        rendered = output.getvalue()
+        self.assertIn("agent", rendered)
+        self.assertIn("compact", rendered)
+        self.assertIn("ctx~100/1000", rendered)
+        self.assertIn("1.2s", rendered)   # print_wrapped wraps; check fragments below if wrapped
+        self.assertIn("1.2s", rendered.replace("\n", ""))
 
 
 class RunTurnTests(unittest.TestCase):

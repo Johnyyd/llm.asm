@@ -42,6 +42,14 @@ class LineBufferTests(unittest.TestCase):
         buf = LineBuffer(); buf.insert("x"); buf.set("abc")
         self.assertEqual((buf.text, buf.pos), ("abc", 3))
 
+    def test_complete_slash(self) -> None:
+        from agent.lineedit import _complete_slash
+        buf = LineBuffer(); buf.insert("/cl"); buf.pos = len(buf.text)
+        self.assertTrue(_complete_slash(buf, ["/clear", "/compact"]))
+        self.assertEqual(buf.text, "/clear ")
+        ordinary = LineBuffer(); ordinary.insert("hello /cl")
+        self.assertFalse(_complete_slash(ordinary, ["/clear"]))
+
     def test_visible_len_strips_ansi(self) -> None:
         self.assertEqual(visible_len("\x1b[1mx\x1b[0m"), 1)
         self.assertEqual(visible_len("plain"), 5)

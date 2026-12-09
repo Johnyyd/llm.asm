@@ -98,6 +98,23 @@ def _write(text: str) -> None:
     sys.stdout.flush()
 
 
+def _complete_slash(buf: LineBuffer, commands: list[str]) -> bool:
+    """Tab-complete `/command` names; return False for ordinary Tab."""
+    text = buf.text
+    if not text.startswith("/") or any(char.isspace() for char in text):
+        return False
+    matches = [command for command in commands if command.startswith(text)]
+    if not matches:
+        return True
+    match_count = len(matches)
+    common = os.path.commonprefix(matches)
+    if match_count == 1:
+        buf.set(matches[0] + " ")
+    elif len(common) > len(text):
+        buf.set(common)
+    return True
+
+
 def _render(prompt: str, buf: LineBuffer) -> None:
     """Redraw one physical line; horizontally scroll long input."""
     cols = _terminal_columns()
@@ -175,6 +192,7 @@ def read_line(
     *,
     on_toggle: Callable[[], str] | None = None,
     history: list[str] | None = None,
+    commands: list[str] | None = None,
     fd: int | None = None,
 ) -> str:
     """Read one line in cbreak mode. Raises EOFError/KeyboardInterrupt."""
@@ -258,7 +276,9 @@ def read_line(
                 _write("\x1b[2J\x1b[H")
                 _render(current_prompt, buf)
             elif char == "\t":
-                buf.insert("    "); _render(current_prompt, buf)
+                if not commands or not _complete_slash(buf, commands):
+                    buf.insert("    ")
+                _render(current_prompt, buf)
             elif char >= " ":
                 buf.insert(char); _render(current_prompt, buf)
     finally:

@@ -583,6 +583,40 @@ def print_answer(text: Any) -> None:
 
 MODES = {"final", "compact", "verbose"}
 
+SLASH_COMMANDS = sorted({
+    "/help", "/clear", "/reset", "/new", "/status", "/model", "/root", "/pwd", "/tools",
+    "/max-steps", "/steps", "/max-tokens", "/tokens", "/ctx", "/context", "/threads",
+    "/mode", "/trace", "/verbose", "/quiet", "/compact", "/last", "/history", "/memory",
+    "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/quit", "/exit", "/q",
+})
+
+def _git_branch(root: Path) -> str | None:
+    try:
+        git_dir = root / ".git"
+        if git_dir.is_file():
+            pointer = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+            if pointer.startswith("gitdir:"):
+                git_dir = (root / pointer.split(":", 1)[1].strip()).resolve()
+            else:
+                return None
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if head.startswith("ref: refs/heads/"):
+            return head.rsplit("/", 1)[-1]
+        if len(head) >= 7:
+            return head[:7]
+    except OSError:
+        return None
+    return None
+
+
+def _short_root(root: Path) -> str:
+    try:
+        home = Path.home().resolve()
+        resolved = root.resolve()
+        return "~/" + resolved.relative_to(home).as_posix()
+    except (OSError, ValueError):
+        return str(root)
+
 
 class AgentCli:
     def __init__(
@@ -607,6 +641,7 @@ class AgentCli:
         self._saw_other_tools = False
         self._agent_max_tokens: int | None = None
         self._input_history: list[str] = []
+        self._last_context: dict[str, Any] | None = None
         self.memory_path: Path | None = None
 
     @property
@@ -667,6 +702,7 @@ class AgentCli:
                         prompt,
                         on_toggle=self.toggle_agent_mode,
                         history=self._input_history,
+                        commands=SLASH_COMMANDS,
                     )
                 except (EOFError, KeyboardInterrupt):
                     raise
@@ -729,7 +765,7 @@ class AgentCli:
                 name = str(event.get("name", "tool"))
                 summary, ok, truncated = _tool_result_summary(name, event.get("result", {}))
                 print_wrapped(
-                    "  " + _marker("ok" if ok else "fail") + " " + summary,
+                    ("  └ " if _unicode() else "  `- ") + _marker("ok" if ok else "fail") + " " + summary,
                     color=success if ok else warning if truncated else error,
                 )
                 spinner_start("Thinking")
@@ -747,6 +783,7 @@ class AgentCli:
                 spinner_start("Thinking")
         elif kind == "context_budget":
             spinner_stop()
+            self._last_context = dict(event)
             try:
                 est = int(event.get("prompt_tokens_est", 0))
                 budget = int(event.get("prompt_budget_tokens", 1))
@@ -806,6 +843,7 @@ class AgentCli:
         self.last_answer = ""
         self._saw_list_tools = False
         self._saw_other_tools = False
+        self._last_context = None
         try:
             from agent import memory
             memory.clear_session(self.memory_path)
@@ -861,6 +899,7 @@ class AgentCli:
         start_len = len(self.session)
         self._saw_list_tools = False
         self._saw_other_tools = False
+        self._last_context = None
         started = time.monotonic()
         print()
         print(paint(_rule(), color=_tone("muted", "bright_black"), dim=True))
@@ -903,12 +942,14 @@ class AgentCli:
         took = time.monotonic() - started
         header = _marker("run") + " Assistant"
         if took >= 1:
-            header += f" · {took:.1f}s"
+            header += (" · " if _unicode() else " | ") + f"{took:.1f}s"
         print(paint(header, color=_accent(), bold=True))
         if self._saw_list_tools and not self._saw_other_tools and self.mode != "verbose":
             print_answer(_render_compact_tool_listing())
         else:
             print_answer(answer)
+        _printed_elapsed = time.monotonic() - started
+        self._footer(_printed_elapsed)
 
     def _print_user_message(self, request: str) -> None:
         """Echo the user's request with a hanging indent, Claude Code `❯` style."""
@@ -918,6 +959,29 @@ class AgentCli:
         print(marker + paint(lines[0], color=color, bold=True), flush=True)
         for line in lines[1:]:
             print("  " + paint(line, color=color), flush=True)
+
+    def _footer(self, elapsed_s: float) -> None:
+        muted = _tone("muted", "bright_black")
+        context = self._last_context or {}
+        try:
+            prompt_est = int(context.get("prompt_tokens_est", 0))
+            reserved = int(context.get("prompt_budget_tokens", 0))
+            ctx_len = int(context.get("ctx", aw.CTX))
+            ctx_text = f"ctx~{prompt_est}/{reserved} reserved · ctx {ctx_len}"
+        except (TypeError, ValueError):
+            ctx_text = f"ctx {aw.CTX}"
+        branch = _git_branch(aw.AGENT_ROOT)
+        location = _short_root(aw.AGENT_ROOT) + (f" ({branch})" if branch else "")
+        parts = [
+            self.agent_mode(),
+            self.mode,
+            aw.MODEL.name.removesuffix(".asmbin"),
+            ctx_text,
+            f"{elapsed_s:.1f}s",
+            location,
+        ]
+        separator = " · " if _unicode() else " | "
+        print_wrapped(separator.join(parts), color=muted, dim=True)
 
     # ------------------------------ slash commands ---------------------------
 
@@ -1256,8 +1320,8 @@ class AgentCli:
         width = _terminal_width()
         accent = _accent()
         unicode = _unicode()
-        title = "asm-llm Agent"
-        subtitle = "CLI Agent"
+        title = f"asm-llm Agent v{VERSION}"
+        subtitle = "read-only tools · chat↔agent · session memory"
 
         if width < 52:
             print(paint(title, color=accent, bold=True))
@@ -1286,21 +1350,30 @@ class AgentCli:
             print(paint(bottom_left + horizontal * (inner + 2) + bottom_right, color=accent))
 
         print_wrapped("model : " + aw.MODEL.name, width=width)
-        print_wrapped("root  : " + str(aw.AGENT_ROOT), width=width)
+        root_display = str(aw.AGENT_ROOT)
+        branch = _git_branch(aw.AGENT_ROOT)
+        if branch:
+            root_display += f" ({branch})"
+        print_wrapped("root  : " + root_display, width=width)
         print_wrapped("mode  : " + self.mode + "  (output; /mode)", width=width, color=_tone("muted", "bright_black"), dim=True)
         chat_mode = self.agent_mode() == "chat"
+        sep = " · " if unicode else " | "
         print_wrapped(
-            "agent : " + self.agent_mode() + (" · tools off" if chat_mode else " · tools read-only") + " · Shift+Tab chat↔agent",
+            sep.join([
+                "agent : " + self.agent_mode(),
+                "tools off" if chat_mode else "tools read-only",
+                "Shift+Tab chat↔agent" if unicode else "Shift+Tab chat/agent",
+            ]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
         )
         tools = (
             "tools : disabled in chat mode; Shift+Tab to re-enable"
             if chat_mode
             else "tools : list_tools + read_file + list_files + search_files (read-only)"
-        ) + (" · theme=" + os.environ.get("AGENT_THEME", "claude") if unicode else "")
+        ) + (sep + "theme=" + os.environ.get("AGENT_THEME", "claude") if unicode else "")
         print_wrapped(tools, width=width, color=_tone("muted", "bright_black"), dim=True)
         print_wrapped(
-            "Type /help ; /clear ; Shift+Tab ; /mode ; /trace ; /theme ; /model ; /root ; /quit",
+            sep.join(["/help", "/clear", "Shift+Tab", "/mode", "/trace", "/theme", "/model", "/root", "/quit"]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
         )
         print()

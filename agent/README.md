@@ -160,6 +160,15 @@ Each turn is rendered as a short Claude Code-style transcript:
 - The final answer is printed under `⏺ Assistant` and is never truncated; fenced code blocks are preserved.
 - `final` mode collapses everything to `❯ request` + `⏺ Assistant` + answer.
 
+### Keys, completion, footer
+
+- **Shift+Tab** toggles `chat` ↔ `agent` without losing typed input.
+- **Tab** completes `/command` names when input starts with `/`.
+- **Left/Right**, **Home/End**, **Backspace**, **Delete**, **Ctrl+A/E**, **Ctrl+K**, **Ctrl+U**, **Ctrl+W**, **Ctrl+L**.
+- **Up/Down** recalls in-memory input history; **Ctrl+D** on empty exits; **Ctrl+C** cancels; **Enter** submits.
+- Prompt tag shows `[chat]` / `[agent]`.
+- Footer shows chat/agent, output mode, model, `ctx~prompt/reserved`, ctx length, elapsed, `AGENT_ROOT`, git branch; `NO_COLOR`, ASCII, narrow terminals still render.
+
 `/clear` starts a fresh CLI session: it drops the LLM context/tool history, clears the readline + in-memory input history, removes the saved session memory file, wipes the screen/scrollback, and repaints the banner (`/reset` and `/new` are aliases). `/clear screen` only repaints the screen/banner while keeping the conversation; `/clear history` clears the context + input cache and saved memory. `/memory clear`, `/memory on`, `/memory off`, `/memory`, and `/clear history`-style resets manage long-term memory without clearing your screen.
 
 Within one session, turns are linked: `run_agent` receives the whole `self.session`, and the prompt receives a readable `PRIOR CONVERSATION` block (`User:` / `Assistant:`) plus `RECENT TOOL EVENTS`, followed by the current request. So follow-ups like "file đó", "it", or "the above" resolve against earlier turns. `/history [N]` prints the last N raw turns. Bounds: `AGENT_MAX_TURNS` (default 8 recent full turns; older turns are compressed, oldest digest lines drop first) and the `ASM_CTX` budget; instructions tell the model to keep facts from previous questions/answers consistent and reuse relevant earlier information.
