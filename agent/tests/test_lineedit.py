@@ -59,6 +59,15 @@ class LineBufferTests(unittest.TestCase):
         self.assertTrue(_complete_at_file(other, ["README.md"]))
         self.assertEqual(other.text, "x @README.md ")
 
+    def test_complete_at_file_provider_is_lazy(self) -> None:
+        from agent.lineedit import _complete_at_file
+        called: list[bool] = []
+        def provider() -> list[str]:
+            called.append(True); return ["README.md"]
+        buf = LineBuffer(); buf.insert("hello"); buf.pos = len(buf.text)
+        self.assertFalse(_complete_at_file(buf, provider))
+        self.assertEqual(called, [])
+
     def test_visible_len_strips_ansi(self) -> None:
         self.assertEqual(visible_len("\x1b[1mx\x1b[0m"), 1)
         self.assertEqual(visible_len("plain"), 5)

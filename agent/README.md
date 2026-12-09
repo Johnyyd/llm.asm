@@ -171,6 +171,15 @@ Each turn is rendered as a short Claude Code-style transcript:
 - **`/fullscreen`** / **`/tui`** opens optional curses full-screen transcript with mode header, scrolling (`PgUp` / `PgDn`), keybindings, slash commands, tool rendering, Shift+Tab; `/quit` / `Ctrl+D` returns. CLI `--fullscreen`.
 - `/fullscreen` remains read-only; no new tools.
 
+### Performance
+
+- `@file` repository scan is lazy: it runs only after **Tab** in an `@token`, not on every prompt.
+- Full-screen transcript rendering is cached by transcript + terminal width; keypress re-render reuses wrapping/layout.
+- Syntax tokenization regex + keyword sets are precompiled/cached.
+- Context/event rendering remains bounded (`AGENT_MAX_TURNS`, `AGENT_MAX_EVENTS`, `AGENT_MAX_HISTORY_CHARS`, `AGENT_MAX_OBS_CHARS`, `ASM_CTX`); saved session is capped.
+- Streaming `/trace` avoids rebuilding full model output until complete; compact/final avoid noisy raw output.
+- **Read-only boundary verified:** model tools are only `list_tools`, `read_file`, `list_files`, `search_files`; no shell, edit, write, delete, web, git/network, arbitrary Python, or subagent. Host-local session memory writes conversation JSON under user state, not `AGENT_ROOT`, and is not exposed to model tools.
+
 `/clear` starts a fresh CLI session: it drops the LLM context/tool history, clears the readline + in-memory input history, removes the saved session memory file, wipes the screen/scrollback, and repaints the banner (`/reset` and `/new` are aliases). `/clear screen` only repaints the screen/banner while keeping the conversation; `/clear history` clears the context + input cache and saved memory. `/memory clear`, `/memory on`, `/memory off`, `/memory`, and `/clear history`-style resets manage long-term memory without clearing your screen.
 
 Within one session, turns are linked: `run_agent` receives the whole `self.session`, and the prompt receives a readable `PRIOR CONVERSATION` block (`User:` / `Assistant:`) plus `RECENT TOOL EVENTS`, followed by the current request. So follow-ups like "file đó", "it", or "the above" resolve against earlier turns. `/history [N]` prints the last N raw turns. Bounds: `AGENT_MAX_TURNS` (default 8 recent full turns; older turns are compressed, oldest digest lines drop first) and the `ASM_CTX` budget; instructions tell the model to keep facts from previous questions/answers consistent and reuse relevant earlier information.

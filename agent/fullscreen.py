@@ -13,6 +13,7 @@ import re
 import sys
 import textwrap
 import time
+from functools import lru_cache
 from typing import Any
 
 import agent.wrapper as aw
@@ -62,6 +63,11 @@ def _wrapped(kind: str, text: str, width: int) -> list[str]:
             output.append((prefix if first else "  ") + part)
             first = False
     return output or [prefix]
+
+
+@lru_cache(maxsize=8)
+def _transcript_lines_cached(transcript: tuple[tuple[str, str], ...], width: int) -> list[tuple[int, str]]:
+    return _transcript_lines(list(transcript), width)
 
 
 def _transcript_lines(transcript: list[tuple[str, str]], width: int) -> list[tuple[int, str]]:
@@ -239,7 +245,7 @@ def _render(
 
     body_top = 3
     body_height = max(1, height - body_top - 3)
-    rendered = _transcript_lines(transcript, width)
+    rendered = _transcript_lines_cached(tuple(transcript), width)
     # `input_text` is rendered separately; status line is a transient footer.
     max_start = max(0, len(rendered) - body_height)
     scroll = max(0, min(scroll_offset, max_start))

@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
 
 import agent.wrapper as aw
 
-VERSION = "1.9"
+VERSION = "1.10"
 
 HELP = r"""
 asm-llm Agent — CLI kiểu Claude Code (host-side wrapper cho llm.asm)
@@ -561,33 +561,42 @@ def _inline_markdown(line: str) -> str:
     return "".join(out)
 
 
+_KEYWORDS = frozenset({
+    "and", "as", "async", "await", "break", "case", "class", "const", "continue", "def",
+    "del", "do", "elif", "else", "enum", "except", "export", "extends", "false", "fi",
+    "for", "from", "function", "if", "impl", "import", "in", "is", "lambda", "let",
+    "match", "new", "none", "not", "null", "or", "pass", "private", "protected", "pub",
+    "public", "raise", "return", "select", "static", "struct", "super", "switch", "this",
+    "throw", "trait", "true", "try", "type", "use", "var", "void", "while", "with", "yield",
+})
+_JSON_KEYWORDS = frozenset({"true", "false", "null"})
+_SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac", "in", "function"})
+_SQL_KEYWORDS = frozenset({
+    "select", "from", "where", "insert", "update", "delete", "join", "left", "right",
+    "inner", "outer", "on", "and", "or", "not", "null", "create", "table", "alter",
+    "drop", "limit", "order", "by", "group",
+})
+_SYNTAX_TOKEN_RE = re.compile(
+    r"(?P<comment>/\*.*?\*/|//.*|#.*|--.*)"
+    r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
+    r"|(?P<number>\b\d+(?:\.\d+)?\b)"
+    r"|(?P<word>\b[A-Za-z_]+\b)",
+    re.DOTALL,
+)
+
+
 def _syntax_highlight(code: str, language: str = "") -> str:
     """Small dependency-free syntax highlighter for fenced answer blocks."""
     if not color_enabled() or not code.strip():
         return code
     lang = language.strip().lower().split(",", 1)[0]
-    keywords = {
-        "and", "as", "async", "await", "break", "case", "class", "const", "continue", "def",
-        "del", "do", "elif", "else", "enum", "except", "export", "extends", "false", "fi",
-        "for", "from", "function", "if", "impl", "import", "in", "is", "lambda", "let",
-        "match", "new", "none", "not", "null", "or", "pass", "private", "protected", "pub",
-        "public", "raise", "return", "select", "static", "struct", "super", "switch", "this",
-        "throw", "trait", "true", "try", "type", "use", "var", "void", "while", "with", "yield",
-    }
+    keywords = _KEYWORDS
     if lang in {"json", "jsonc"}:
-        keywords = {"true", "false", "null"}
+        keywords = _JSON_KEYWORDS
     elif lang in {"sh", "shell", "bash", "zsh", "console"}:
-        keywords = {"if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac", "in", "function"}
-    elif lang in {"sql"}:
-        keywords = {"select", "from", "where", "insert", "update", "delete", "join", "left", "right", "inner", "outer", "on", "and", "or", "not", "null", "create", "table", "alter", "drop", "limit", "order", "by", "group"}
-
-    token_re = re.compile(
-        r"(?P<comment>/\*.*?\*/|//.*|#.*|--.*)"
-        r"|(?P<string>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"
-        r"|(?P<number>\b\d+(?:\.\d+)?\b)"
-        r"|(?P<word>\b[A-Za-z_]+\b)",
-        re.DOTALL,
-    )
+        keywords = _SHELL_KEYWORDS
+    elif lang == "sql":
+        keywords = _SQL_KEYWORDS
 
     def replace(match: re.Match[str]) -> str:
         token = match.group(0)
@@ -602,7 +611,7 @@ def _syntax_highlight(code: str, language: str = "") -> str:
             return paint(token, color=_accent(), bold=True)
         return token
 
-    return token_re.sub(replace, code)
+    return _SYNTAX_TOKEN_RE.sub(replace, code)
 
 
 def _split_table_row(line: str) -> list[str]:
@@ -874,7 +883,7 @@ class AgentCli:
                         on_toggle=self.toggle_agent_mode,
                         history=self._input_history,
                         commands=SLASH_COMMANDS,
-                        file_commands=_safe_file_candidates(),
+                        file_commands=_safe_file_candidates,
                     )
                 except (EOFError, KeyboardInterrupt):
                     raise

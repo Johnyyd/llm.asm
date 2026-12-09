@@ -115,7 +115,7 @@ def _complete_slash(buf: LineBuffer, commands: list[str]) -> bool:
     return True
 
 
-def _complete_at_file(buf: LineBuffer, files: list[str]) -> bool:
+def _complete_at_file(buf: LineBuffer, files: list[str] | Callable[[], list[str]]) -> bool:
     """Tab-complete `@relative/path` references inside AGENT_ROOT."""
     text = buf.text[: buf.pos]
     token_start = buf.pos
@@ -125,7 +125,8 @@ def _complete_at_file(buf: LineBuffer, files: list[str]) -> bool:
     if not token.startswith("@"):
         return False
     needle = token[1:]
-    matches = [path for path in files if path.startswith(needle)]
+    available_files = files() if callable(files) else files
+    matches = [path for path in available_files if path.startswith(needle)]
     if not matches:
         return True
     match_count = len(matches)
@@ -219,7 +220,7 @@ def read_line(
     on_toggle: Callable[[], str] | None = None,
     history: list[str] | None = None,
     commands: list[str] | None = None,
-    file_commands: list[str] | None = None,
+    file_commands: list[str] | Callable[[], list[str]] | None = None,
     fd: int | None = None,
 ) -> str:
     """Read one line in cbreak mode. Raises EOFError/KeyboardInterrupt."""

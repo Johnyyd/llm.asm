@@ -12,6 +12,16 @@ import agent.fullscreen as fs
 
 
 class FullscreenTests(unittest.TestCase):
+    def test_transcript_rendering_cache_reused_for_same_transcript(self) -> None:
+        fs._transcript_lines_cached.cache_clear()
+        sample = (("user", "hello"), ("assistant", "world"))
+        first = fs._transcript_lines_cached(sample, 80)
+        info1 = fs._transcript_lines_cached.cache_info()
+        second = fs._transcript_lines_cached(sample, 80)
+        info2 = fs._transcript_lines_cached.cache_info()
+        self.assertEqual(first, second)
+        self.assertEqual(info2.hits, info1.hits + 1)
+
     def test_transcript_wrapping_markers(self) -> None:
         lines = fs._transcript_lines([
             ("user", "hello"),
