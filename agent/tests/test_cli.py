@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import agent.cli as c
 import agent.wrapper as aw
 from agent.cli import AgentCli, _render_compact_tool_listing, print_answer
 
@@ -580,6 +581,32 @@ class CliRenderingTests(unittest.TestCase):
 
 
 class CliUiTests(unittest.TestCase):
+    def test_prompt_uses_compact_claude_style_arrow_without_brand_prefix(self) -> None:
+        rendered = c._prompt("agent")
+        self.assertTrue(rendered.startswith(c._marker("user") + "[agent]"))
+        self.assertNotIn("asm-llm", rendered)
+        self.assertNotIn("[agent]>", rendered)
+
+    def test_banner_box_is_compact_on_wide_terminals(self) -> None:
+        import contextlib
+        import io
+
+        old_columns = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "120"
+        try:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                AgentCli(verbose=False, mode="compact").banner()
+            rendered = output.getvalue()
+            first_line = rendered.splitlines()[0]
+            self.assertGreater(len(first_line), 32)
+            self.assertLessEqual(len(first_line), 76)
+        finally:
+            if old_columns is None:
+                os.environ.pop("COLUMNS", None)
+            else:
+                os.environ["COLUMNS"] = old_columns
+
     def test_gpu_banner_shows_backend_server_model_not_asmbin(self) -> None:
         import contextlib
         import io

@@ -276,13 +276,13 @@ def _on_resize(signum: int, frame: Any) -> None:
 
 def _prompt(mode: str | None = None) -> str:
     tag = f"[{mode}]" if mode else ""
+    arrow_char = "❯" if _unicode() else ">"
     if not color_enabled():
-        return f"asm-llm{tag}> "
+        return arrow_char + tag + " "
     accent = _accent()
-    name = paint("asm-llm", color=accent, bold=True)
     label = paint(tag, color=_tone("warning", "yellow")) if tag else ""
-    arrow = paint(">", color=accent)
-    return name + label + arrow + " "
+    arrow = paint(arrow_char, color=accent)
+    return arrow + label + " "
 
 
 class Spinner:
@@ -975,7 +975,7 @@ class AgentCli:
                 name = str(event.get("name", "tool"))
                 summary, ok, truncated = _tool_result_summary(name, event.get("result", {}))
                 print_wrapped(
-                    ("  └ " if _unicode() else "  `- ") + _marker("ok" if ok else "fail") + " " + summary,
+                    ("  ⎿ " if _unicode() else "  `- ") + _marker("ok" if ok else "fail") + " " + summary,
                     color=success if ok else warning if truncated else error,
                 )
                 spinner_start("Thinking")
@@ -1594,7 +1594,8 @@ class AgentCli:
             print(paint(title, color=accent, bold=True))
             print_wrapped(subtitle, width=width, color=_tone("muted", "bright_black"), dim=True)
         else:
-            inner = width - 4
+            box_width = max(32, min(width, 76))
+            inner = box_width - 4
             horizontal = "─" if unicode else "-"
             side = "│" if unicode else "|"
             top_left, top_right, bottom_left, bottom_right = ("╭","╮","╰","╯") if unicode else ("+","+","+","+")
@@ -1624,7 +1625,7 @@ class AgentCli:
         else:
             print_wrapped("model   : " + aw.MODEL.name, width=width)
 
-        root_display = str(aw.AGENT_ROOT)
+        root_display = _short_root(aw.AGENT_ROOT)
         branch = _git_branch(aw.AGENT_ROOT)
         if branch:
             root_display += f" ({branch})"

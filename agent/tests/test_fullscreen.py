@@ -32,7 +32,7 @@ class FullscreenTests(unittest.TestCase):
         rendered = "\n".join(line for _color, line in lines)
         self.assertIn("❯ hello", rendered)
         self.assertIn("⏺", rendered)
-        self.assertIn("└ ok", rendered)
+        self.assertIn("⎿ ok", rendered)
 
     def test_run_turn_records_tools_assistant_and_session(self) -> None:
         def fake_model(prompt: str, max_tokens: int = 512) -> str:

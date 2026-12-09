@@ -45,7 +45,7 @@ def _wrapped(kind: str, text: str, width: int) -> list[str]:
         "user": "❯",
         "assistant": "⏺",
         "tool": "⏺",
-        "result": "└",
+        "result": "⎿",
         "thought": "✻",
         "system": "·",
         "error": "✗",
