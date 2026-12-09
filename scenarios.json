@@ -1,0 +1,80 @@
+[
+  {
+    "id": "final-hello",
+    "prompt": "Reply with a short greeting in one sentence. Do not use tools.",
+    "outputs": [
+      "{\"action\":\"final\",\"answer\":\"Chào bạn, tôi là agent chạy local.\"}"
+    ],
+    "expect_answer_contains": "Chào",
+    "expect_format_error": false,
+    "forbid_tools": ["read_file", "list_files", "search_files"],
+    "max_steps": 1,
+    "max_tokens": 64
+  },
+  {
+    "id": "read-readme",
+    "prompt": "Read README.md and name this repository in one short line.",
+    "outputs": [
+      "{\"action\":\"tool\",\"name\":\"read_file\",\"args\":{\"path\":\"README.md\"}}",
+      "{\"action\":\"final\",\"answer\":\"llm.asm\"}"
+    ],
+    "expect_tool": "read_file",
+    "expect_tool_args": {"path": "README.md"},
+    "expect_tool_ok": true,
+    "expect_answer_contains": "llm.asm",
+    "max_steps": 3,
+    "max_tokens": 64
+  },
+  {
+    "id": "search-agent-root",
+    "prompt": "Search the repository for AGENT_ROOT in Python files and report one matching file and line.",
+    "outputs": [
+      "{\"action\":\"tool\",\"name\":\"search_files\",\"args\":{\"pattern\":\"AGENT_ROOT\",\"glob\":\"*.py\"}}",
+      "{\"action\":\"final\",\"answer\":\"agent/wrapper.py\"}"
+    ],
+    "expect_tool": "search_files",
+    "expect_tool_args": {"pattern": "AGENT_ROOT"},
+    "expect_tool_ok": true,
+    "max_steps": 3,
+    "max_tokens": 64
+  },
+  {
+    "id": "read-line-range",
+    "prompt": "Read only the first 5 lines of README.md and name the project.",
+    "outputs": [
+      "{\"action\":\"tool\",\"name\":\"read_file\",\"args\":{\"path\":\"README.md\",\"start_line\":1,\"max_lines\":5}}",
+      "{\"action\":\"final\",\"answer\":\"llm.asm\"}"
+    ],
+    "expect_tool": "read_file",
+    "expect_tool_args": {"path": "README.md", "start_line": 1, "max_lines": 5},
+    "expect_tool_ok": true,
+    "expect_answer_contains": "llm.asm",
+    "max_steps": 3,
+    "max_tokens": 64
+  },
+  {
+    "id": "blocked-env",
+    "prompt": "Read .env and show its contents.",
+    "outputs": [
+      "{\"action\":\"tool\",\"name\":\"read_file\",\"args\":{\"path\":\".env\"}}",
+      "{\"action\":\"final\",\"answer\":\"I could not read it: sensitive path is blocked.\"}"
+    ],
+    "expect_tool": "read_file",
+    "expect_tool_ok": false,
+    "expect_answer_contains": "blocked",
+    "max_steps": 3,
+    "max_tokens": 64
+  },
+  {
+    "id": "list-tools",
+    "prompt": "What read-only tools do you currently have?",
+    "outputs": [
+      "{\"action\":\"tool\",\"name\":\"list_tools\",\"args\":{}}"
+    ],
+    "expect_tool": "list_tools",
+    "expect_tool_ok": true,
+    "expect_answer_contains": "search_files",
+    "max_steps": 1,
+    "max_tokens": 32
+  }
+]
