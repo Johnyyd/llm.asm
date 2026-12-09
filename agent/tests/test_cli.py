@@ -505,6 +505,21 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("scenarios.json", rendered)
         bullet = "•" if "•" in rendered else "-"
         self.assertIn(bullet + " dùng", rendered)
+
+    def test_print_answer_renders_tables(self) -> None:
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            print_answer("| Tool | Args |\n| --- | --- |\n| `read_file` | `path` |\n| list_files | path, recursive |")
+        rendered = output.getvalue()
+        self.assertIn("Tool", rendered)
+        self.assertIn("read_file", rendered)
+        self.assertIn("list_files", rendered)
+        self.assertIn("path, recursive", rendered)
+        self.assertRegex(rendered, r"\|-+\|-+\|")
+        self.assertNotIn("```", rendered)
     def test_footer_shows_mode_context_elapsed_root_and_branch(self) -> None:
         import agent.wrapper as aw
         import contextlib

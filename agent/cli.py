@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
 
 import agent.wrapper as aw
 
-VERSION = "1.7"
+VERSION = "1.8"
 
 HELP = r"""
 asm-llm Agent — CLI kiểu Claude Code (host-side wrapper cho llm.asm)
@@ -74,6 +74,7 @@ Slash commands:
   /events [FILTER]         In event kinds + counts
   /routing [auto|always|never]   auto/always: LLM tự chọn tool; never: tắt tool (không keyword)
   Shift+Tab                Chuyển chat (nhanh, không tool) ↔ agent (tool) đang gõ dở; prompt + banner hiện chế độ
+  Tab                      Complete `/command`, safe `@file`; Shift+Tab chuyển mode
   /harness [FILE] [mock|real] [-v]   Chạy evaluation harness; mặc định mock built-in
   /eval                    Alias /harness
   /theme                   Xem themes / accent
@@ -559,26 +560,91 @@ def _inline_markdown(line: str) -> str:
     return "".join(out)
 
 
+def _split_table_row(line: str) -> list[str]:
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|"):
+        body = body[:-1]
+    return [cell.strip() for cell in body.split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    cells = _split_table_row(line)
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells)
+
+
+def _is_table_start(lines: list[str], index: int) -> bool:
+    return (
+        index + 1 < len(lines)
+        and lines[index].strip().startswith("|")
+        and _split_table_row(lines[index]) != []
+        and _is_table_separator(lines[index + 1])
+    )
+
+
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    columns = max([len(headers), *(len(row) for row in rows)] or [1])
+
+    def pad(row: list[str]) -> list[str]:
+        return row + [""] * (columns - len(row))
+
+    headers = pad(headers)
+    rows = [pad(row) for row in rows]
+    widths = [1] * columns
+    for row in [headers, *rows]:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(_strip_inline_markdown(cell)))
+
+    def render_row(row: list[str]) -> str:
+        rendered: list[str] = []
+        for index, cell in enumerate(row):
+            plain_len = len(_strip_inline_markdown(cell))
+            rendered.append(_inline_markdown(cell) + " " * max(0, widths[index] - plain_len))
+        return "| " + " | ".join(rendered) + " |"
+
+    print(render_row(headers), flush=True)
+    print("|" + "|".join("-" * (width + 2) for width in widths) + "|", flush=True)
+    for row in rows:
+        print(render_row(row), flush=True)
+
+
 def print_answer(text: Any) -> None:
-    """Simple terminal Markdown printing; preserve fenced code blocks."""
+    """Terminal Markdown printing; preserve code blocks + render simple tables."""
     width = _terminal_width() - 1
     lines = str(text).splitlines() or [""]
     in_code = False
-    for line in lines:
+    index = 0
+    while index < len(lines):
+        line = lines[index]
         if line.lstrip().startswith("```"):
             print(line, flush=True)
             in_code = not in_code
+            index += 1
             continue
         if in_code:
             print(line, flush=True)
+            index += 1
         elif not line.strip():
             print()
+            index += 1
+        elif not in_code and _is_table_start(lines, index):
+            headers = _split_table_row(line)
+            index += 2
+            rows: list[list[str]] = []
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                rows.append(_split_table_row(lines[index]))
+                index += 1
+            _print_table(headers, rows)
         else:
             plain = _strip_inline_markdown(line)
             if len(plain) <= width:
                 print(_inline_markdown(line), flush=True)
             else:
                 print_wrapped(plain)
+            index += 1
 
 
 MODES = {"final", "compact", "verbose"}
@@ -607,6 +673,24 @@ def _git_branch(root: Path) -> str | None:
     except OSError:
         return None
     return None
+
+
+def _safe_file_candidates(limit: int = 500) -> list[str]:
+    """Read-only safe file list for `@file` completion."""
+    try:
+        result = aw.list_files({"path": ".", "recursive": True, "max_entries": limit})
+    except Exception:
+        return []
+    entries = result.get("entries", [])
+    if not isinstance(entries, list):
+        return []
+    return [
+        str(entry.get("path", ""))
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("type") == "file"
+        and str(entry.get("path", ""))
+    ][:limit]
 
 
 def _short_root(root: Path) -> str:
@@ -703,6 +787,7 @@ class AgentCli:
                         on_toggle=self.toggle_agent_mode,
                         history=self._input_history,
                         commands=SLASH_COMMANDS,
+                        file_commands=_safe_file_candidates(),
                     )
                 except (EOFError, KeyboardInterrupt):
                     raise

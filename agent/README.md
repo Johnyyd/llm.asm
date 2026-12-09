@@ -163,7 +163,7 @@ Each turn is rendered as a short Claude Code-style transcript:
 ### Keys, completion, footer
 
 - **Shift+Tab** toggles `chat` ↔ `agent` without losing typed input.
-- **Tab** completes `/command` names when input starts with `/`.
+- **Tab** completes `/command` names when input starts with `/`, or safe in-root `@file` paths.
 - **Left/Right**, **Home/End**, **Backspace**, **Delete**, **Ctrl+A/E**, **Ctrl+K**, **Ctrl+U**, **Ctrl+W**, **Ctrl+L**.
 - **Up/Down** recalls in-memory input history; **Ctrl+D** on empty exits; **Ctrl+C** cancels; **Enter** submits.
 - Prompt tag shows `[chat]` / `[agent]`.
@@ -215,7 +215,7 @@ Saved sessions are bounded (latest 400 events), restored on startup, saved after
 
 CLI args: `--mode final|compact|verbose`, `--trace`, `--quiet`, `--no-trace`. `AGENT_UI_MODE` sets default.
 
-**Compact rendering:** `read_file`, `list_files`, `search_files`, `list_tools` results are summarized; `did_you_mean`, `ok=false`, `truncated`, `has_more_lines`, `observation_truncated`, retry messages, repeated-call correction hints, and `did_you_mean` correction hints remain visible. Full JSON requires `/trace`. Answer output preserves fenced code blocks. TTY spinner + elapsed time; ASCII/Unicode + `NO_COLOR` fallbacks.
+**Compact rendering:** `read_file`, `list_files`, `search_files`, `list_tools` results are summarized; `did_you_mean`, `ok=false`, `truncated`, `has_more_lines`, `observation_truncated`, retry messages, repeated-call correction hints, and `did_you_mean` correction hints remain visible. Full JSON requires `/trace`. **Answer output preserves fenced code blocks**; headings, bullets, `**bold**`, `` `inline code` ``, and simple `| tables |`. TTY spinner + elapsed time; ASCII/Unicode + `NO_COLOR` fallbacks.
 
 **Reliability details:** failed or cancelled turns roll back partial events from that turn; earlier history is kept; `/clear` resets. `/ctx` requires at least 32 (a ~1.5k-token system prompt needs `ASM_CTX=8192`). `[context]` lines appear when history had to trim; `truncated` marks truncated tool output. `/status` shows `mode`, `tools`, `routing`, `timeout_s`/`timeout_est_s`, `prompt_budget_tokens`, `system_tokens_est`, `max_history_chars`, and `max_obs_chars`.
 

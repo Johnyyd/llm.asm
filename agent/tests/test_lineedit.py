@@ -50,6 +50,15 @@ class LineBufferTests(unittest.TestCase):
         ordinary = LineBuffer(); ordinary.insert("hello /cl")
         self.assertFalse(_complete_slash(ordinary, ["/clear"]))
 
+    def test_complete_at_file(self) -> None:
+        from agent.lineedit import _complete_at_file
+        buf = LineBuffer(); buf.insert("read @scen"); buf.pos = len(buf.text)
+        self.assertTrue(_complete_at_file(buf, ["scenarios.json", "scenario.json", "README.md"]))
+        self.assertEqual(buf.text, "read @scenario")   # common prefix
+        other = LineBuffer(); other.insert("x @README"); other.pos = len(other.text)
+        self.assertTrue(_complete_at_file(other, ["README.md"]))
+        self.assertEqual(other.text, "x @README.md ")
+
     def test_visible_len_strips_ansi(self) -> None:
         self.assertEqual(visible_len("\x1b[1mx\x1b[0m"), 1)
         self.assertEqual(visible_len("plain"), 5)

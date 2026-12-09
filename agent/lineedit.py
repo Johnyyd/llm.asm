@@ -115,6 +115,32 @@ def _complete_slash(buf: LineBuffer, commands: list[str]) -> bool:
     return True
 
 
+def _complete_at_file(buf: LineBuffer, files: list[str]) -> bool:
+    """Tab-complete `@relative/path` references inside AGENT_ROOT."""
+    text = buf.text[: buf.pos]
+    token_start = buf.pos
+    while token_start > 0 and not buf.text[token_start - 1].isspace():
+        token_start -= 1
+    token = buf.text[token_start : buf.pos]
+    if not token.startswith("@"):
+        return False
+    needle = token[1:]
+    matches = [path for path in files if path.startswith(needle)]
+    if not matches:
+        return True
+    match_count = len(matches)
+    common = os.path.commonprefix(matches)
+    if match_count == 1:
+        replacement = "@" + matches[0] + " "
+    elif len(common) > len(needle):
+        replacement = "@" + common
+    else:
+        return True
+    buf.text = buf.text[:token_start] + replacement + buf.text[buf.pos :]
+    buf.pos = token_start + len(replacement)
+    return True
+
+
 def _render(prompt: str, buf: LineBuffer) -> None:
     """Redraw one physical line; horizontally scroll long input."""
     cols = _terminal_columns()
@@ -193,6 +219,7 @@ def read_line(
     on_toggle: Callable[[], str] | None = None,
     history: list[str] | None = None,
     commands: list[str] | None = None,
+    file_commands: list[str] | None = None,
     fd: int | None = None,
 ) -> str:
     """Read one line in cbreak mode. Raises EOFError/KeyboardInterrupt."""
@@ -276,9 +303,11 @@ def read_line(
                 _write("\x1b[2J\x1b[H")
                 _render(current_prompt, buf)
             elif char == "\t":
-                if not commands or not _complete_slash(buf, commands):
-                    buf.insert("    ")
-                _render(current_prompt, buf)
+                if commands and _complete_slash(buf, commands):
+                    _render(current_prompt, buf); continue
+                if file_commands and _complete_at_file(buf, file_commands):
+                    _render(current_prompt, buf); continue
+                buf.insert("    "); _render(current_prompt, buf)
             elif char >= " ":
                 buf.insert(char); _render(current_prompt, buf)
     finally:
