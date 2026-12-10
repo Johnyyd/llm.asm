@@ -100,7 +100,7 @@ class ActionTests(unittest.TestCase):
         tools = result["tools"]
         assert isinstance(tools, list)
         names = {tool["name"] for tool in tools}
-        self.assertEqual(names, {"list_tools", "read_file", "list_files", "search_files"})
+        self.assertEqual(names, {"list_tools", "read_file", "list_files", "search_files", "git_status", "git_diff"})
         rendered = json.dumps(tools, ensure_ascii=False)
         self.assertIn("list_files", rendered)
         self.assertIn("not list agent tools", rendered)

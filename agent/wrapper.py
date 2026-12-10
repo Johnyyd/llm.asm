@@ -85,6 +85,16 @@ OPENAI_TEMPERATURE = float(os.environ.get("AGENT_OPENAI_TEMPERATURE", "0"))
 OPENAI_CHAT_TEMPLATE_KWARGS = os.environ.get(
     "AGENT_OPENAI_CHAT_TEMPLATE_KWARGS", '{"enable_thinking": false}'
 ).strip()
+OPENAI_RESPONSE_FORMAT = os.environ.get(
+    "AGENT_OPENAI_RESPONSE_FORMAT", "json_object"
+).strip().lower()
+ALLOW_WRITE = os.environ.get("AGENT_ALLOW_WRITE", "0").strip().lower() in {
+    "1", "true", "yes", "on"
+}
+
+
+def write_enabled() -> bool:
+    return bool(ALLOW_WRITE)
 
 CODING_AGENT_SYSTEM = """
 You are a careful terminal coding agent. Help with software engineering tasks,
@@ -106,6 +116,9 @@ Your ONLY tools are read-only; repository inspection is sandboxed:
   file names; use `list_files`, `did_you_mean`, or `read_file` for a named path.
   On no content match, `did_you_mean` may list close safe file-name matches;
   correct your query/name and let yourself choose the next action.
+- git_status(path?): show working-tree git status inside AGENT_ROOT (read-only).
+- git_diff(path?, staged=false, max_lines=200): show unified git diff inside
+  AGENT_ROOT (read-only).
 
 There is NO shell, command execution, test runner, build, edit, write, delete,
 rename, move, git, web, network, package installation, external API, subagent,
@@ -325,16 +338,46 @@ def _openai_chat_template_kwargs() -> dict[str, Any]:
     return value
 
 
-def openai_payload(prompt: str, max_tokens: int, *, stream: bool) -> dict[str, Any]:
+import contextvars
+
+_JSON_MODE_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar("agent_json_mode", default=False)
+_WRITE_APPROVAL_CTX: contextvars.ContextVar[Callable[[str, str], bool] | None] = contextvars.ContextVar(
+    "agent_write_approval", default=None
+)
+
+
+def _split_openai_messages(prompt: str) -> list[dict[str, str]]:
+    """Split constant SYSTEM prefix into a system role message for KV-cache reuse."""
+    system_prefix = SYSTEM.strip()
+    if system_prefix and prompt.startswith(system_prefix):
+        rest = prompt[len(system_prefix):].lstrip("\n")
+        if rest:
+            return [
+                {"role": "system", "content": system_prefix},
+                {"role": "user", "content": rest},
+            ]
+    return [{"role": "user", "content": prompt}]
+
+
+def openai_payload(
+    prompt: str,
+    max_tokens: int,
+    *,
+    stream: bool,
+    json_mode: bool | None = None,
+) -> dict[str, Any]:
     """Request body for an OpenAI-compatible chat-completions endpoint."""
+    use_json = _JSON_MODE_CTX.get() if json_mode is None else json_mode
     payload: dict[str, Any] = {
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": _split_openai_messages(prompt),
         "max_tokens": max(1, max_tokens),
         "temperature": OPENAI_TEMPERATURE,
         "stream": stream,
     }
     if OPENAI_MODEL:
         payload["model"] = OPENAI_MODEL
+    if use_json and OPENAI_RESPONSE_FORMAT in {"json_object", "json"}:
+        payload["response_format"] = {"type": "json_object"}
     template_kwargs = _openai_chat_template_kwargs()
     if template_kwargs:
         # llama.cpp: disable Qwen3 thinking so the JSON protocol stays terse.
@@ -354,21 +397,30 @@ def _openai_headers(stream: bool) -> dict[str, str]:
 
 def _openai_request(prompt: str, max_tokens: int, *, stream: bool) -> Any:
     payload = openai_payload(prompt, max_tokens, stream=stream)
-    request = urllib.request.Request(
-        OPENAI_BASE_URL + "/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=_openai_headers(stream),
-        method="POST",
-    )
-    try:
-        return urllib.request.urlopen(request, timeout=OPENAI_TIMEOUT_S)
-    except urllib.error.HTTPError as e:
-        body = e.read()[:4_000].decode("utf-8", "replace")
-        raise RuntimeError(f"gpu backend HTTP {e.code}: {body}") from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise RuntimeError(
-            f"gpu backend unavailable at {OPENAI_BASE_URL}: {e}"
-        ) from e
+    for attempt in range(2):
+        request = urllib.request.Request(
+            OPENAI_BASE_URL + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=_openai_headers(stream),
+            method="POST",
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=OPENAI_TIMEOUT_S)
+        except urllib.error.HTTPError as e:
+            body = e.read()[:4_000].decode("utf-8", "replace")
+            if (
+                attempt == 0
+                and "response_format" in payload
+                and e.code in {400, 422}
+                and "response_format" in body.lower()
+            ):
+                payload.pop("response_format", None)
+                continue
+            raise RuntimeError(f"gpu backend HTTP {e.code}: {body}") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise RuntimeError(
+                f"gpu backend unavailable at {OPENAI_BASE_URL}: {e}"
+            ) from e
 
 
 def _openai_message_text(message: Any) -> str:
@@ -859,7 +911,58 @@ def validate(obj: dict[str, Any]) -> None:
                 raise ValueError(f"search_files.max_matches must be <= {MAX_SEARCH_MATCHES}")
             return
 
-        raise ValueError("unknown tool; only list_tools, read_file, list_files, search_files are allowed")
+        if name == "git_status":
+            allowed = {"path"}
+            extra = set(args) - allowed
+            if extra:
+                raise ValueError(f"git_status.args unknown keys: {sorted(extra)}")
+            if "path" in args and (not isinstance(args["path"], str) or not args["path"].strip()):
+                raise ValueError("git_status.path must be a non-empty string")
+            return
+
+        if name == "git_diff":
+            allowed = {"path", "staged", "max_lines"}
+            extra = set(args) - allowed
+            if extra:
+                raise ValueError(f"git_diff.args unknown keys: {sorted(extra)}")
+            if "path" in args and (not isinstance(args["path"], str) or not args["path"].strip()):
+                raise ValueError("git_diff.path must be a non-empty string")
+            if not isinstance(args.get("staged", False), bool):
+                raise ValueError("git_diff.staged must be boolean")
+            max_lines = args.get("max_lines", 200)
+            if not isinstance(max_lines, int) or isinstance(max_lines, bool) or max_lines < 1:
+                raise ValueError("git_diff.max_lines must be integer >=1")
+            if max_lines > MAX_LINE_SPAN:
+                raise ValueError(f"git_diff.max_lines must be <= {MAX_LINE_SPAN}")
+            return
+
+        if name == "edit_file" and write_enabled():
+            allowed = {"path", "target", "replacement"}
+            extra = set(args) - allowed
+            if extra:
+                raise ValueError(f"edit_file.args unknown keys: {sorted(extra)}")
+            if not isinstance(args.get("path"), str) or not args["path"].strip():
+                raise ValueError("edit_file.path must be a non-empty string")
+            if not isinstance(args.get("target"), str) or not args["target"]:
+                raise ValueError("edit_file.target must be a non-empty string")
+            if not isinstance(args.get("replacement"), str):
+                raise ValueError("edit_file.replacement must be a string")
+            return
+
+        if name == "write_file" and write_enabled():
+            allowed = {"path", "content", "overwrite"}
+            extra = set(args) - allowed
+            if extra:
+                raise ValueError(f"write_file.args unknown keys: {sorted(extra)}")
+            if not isinstance(args.get("path"), str) or not args["path"].strip():
+                raise ValueError("write_file.path must be a non-empty string")
+            if not isinstance(args.get("content"), str):
+                raise ValueError("write_file.content must be a string")
+            if not isinstance(args.get("overwrite", False), bool):
+                raise ValueError("write_file.overwrite must be boolean")
+            return
+
+        raise ValueError("unknown tool; only registered tools are allowed")
 
     raise ValueError("action must be 'final' or 'tool'")
 
@@ -951,6 +1054,36 @@ def list_tools(args: dict[str, Any]) -> dict[str, Any]:
                 "required": ["pattern"],
                 "additional_args": False,
             },
+            {
+                "name": "git_status",
+                "description": "Show read-only git working-tree status inside AGENT_ROOT.",
+                "args": {"path": "optional path inside AGENT_ROOT"},
+                "required": [],
+                "additional_args": False,
+            },
+            {
+                "name": "git_diff",
+                "description": "Show read-only unified git diff inside AGENT_ROOT.",
+                "args": {"path": "optional path inside AGENT_ROOT", "staged": False, "max_lines": 200},
+                "required": [],
+                "additional_args": False,
+            },
+            *([
+                {
+                    "name": "edit_file",
+                    "description": "Replace exact target text in a UTF-8 file inside AGENT_ROOT (requires user confirmation).",
+                    "args": {"path": "file path", "target": "exact text to replace", "replacement": "new text"},
+                    "required": ["path", "target", "replacement"],
+                    "additional_args": False,
+                },
+                {
+                    "name": "write_file",
+                    "description": "Create or overwrite a UTF-8 file inside AGENT_ROOT (requires user confirmation).",
+                    "args": {"path": "file path", "content": "full text", "overwrite": False},
+                    "required": ["path", "content"],
+                    "additional_args": False,
+                },
+            ] if write_enabled() else []),
         ],
     }
 
@@ -1288,11 +1421,148 @@ def search_files(args: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def git_status(args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only git status inside AGENT_ROOT."""
+    root = AGENT_ROOT.resolve()
+    raw_path = args.get("path", ".")
+    target_rel = _normalize_tool_path(str(raw_path), root)
+    if target_rel != Path(".") and _is_sensitive(target_rel):
+        raise PermissionError("blocked sensitive path")
+    cmd = ["git", "-C", str(root), "status", "--short", "-b"]
+    if target_rel != Path("."):
+        cmd.extend(["--", target_rel.as_posix()])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": f"git status failed: {e}"}
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or proc.stdout or "not a git repository").strip()}
+    lines = proc.stdout.splitlines()
+    branch = lines[0].removeprefix("## ").strip() if lines and lines[0].startswith("## ") else ""
+    entries: list[str] = []
+    for entry in lines[1:] if branch else lines:
+        path_part = entry[3:].strip().split(" -> ")[-1].strip()
+        if path_part and _is_sensitive(Path(path_part)):
+            continue
+        entries.append(entry)
+    truncated = len(entries) > MAX_LIST_ENTRIES
+    entries = entries[:MAX_LIST_ENTRIES]
+    return {
+        "ok": True,
+        "branch": branch,
+        "clean": len(entries) == 0,
+        "entries": entries,
+        "truncated": truncated,
+    }
+
+
+def git_diff(args: dict[str, Any]) -> dict[str, Any]:
+    """Read-only git diff inside AGENT_ROOT."""
+    root = AGENT_ROOT.resolve()
+    raw_path = args.get("path")
+    target_rel: Path | None = None
+    if raw_path is not None:
+        target_rel = _normalize_tool_path(str(raw_path), root)
+        if _is_sensitive(target_rel):
+            raise PermissionError("blocked sensitive path")
+    staged = bool(args.get("staged", False))
+    max_lines = int(args.get("max_lines", 200))
+    cmd = ["git", "-C", str(root), "diff"]
+    if staged:
+        cmd.append("--cached")
+    if target_rel is not None and target_rel != Path("."):
+        cmd.extend(["--", target_rel.as_posix()])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": f"git diff failed: {e}"}
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr or proc.stdout or "git diff failed").strip()}
+    diff_lines = proc.stdout.splitlines()
+    truncated = len(diff_lines) > max_lines
+    clipped = diff_lines[:max_lines]
+    return {
+        "ok": True,
+        "staged": staged,
+        "path": target_rel.as_posix() if target_rel is not None else ".",
+        "diff": "\n".join(clipped),
+        "lines_returned": len(clipped),
+        "total_lines": len(diff_lines),
+        "truncated": truncated,
+    }
+
+
+def _confirm_write_action(rel: Path, old_text: str, new_text: str) -> bool:
+    approver = _WRITE_APPROVAL_CTX.get()
+    if approver is None:
+        return False
+    diff_lines = list(difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=f"a/{rel.as_posix()}",
+        tofile=f"b/{rel.as_posix()}",
+        n=3,
+    ))
+    return bool(approver(rel.as_posix(), "".join(diff_lines)))
+
+
+def edit_file(args: dict[str, Any]) -> dict[str, Any]:
+    """Opt-in sandboxed exact-text replacement inside AGENT_ROOT."""
+    if not write_enabled():
+        raise PermissionError("write tools disabled; enable with --allow-write or AGENT_ALLOW_WRITE=1")
+    root = AGENT_ROOT.resolve(strict=True)
+    rel = _normalize_tool_path(str(args["path"]).strip(), root)
+    if _is_sensitive(rel):
+        raise PermissionError("blocked sensitive path")
+    target_path = root.joinpath(rel)
+    if not target_path.is_file():
+        raise _missing_path_error(root, rel)
+    old_text = target_path.read_text(encoding="utf-8")
+    target = str(args["target"])
+    replacement = str(args["replacement"])
+    occurrences = old_text.count(target)
+    if occurrences == 0:
+        return {"ok": False, "path": rel.as_posix(), "error": "target text not found"}
+    if occurrences > 1:
+        return {"ok": False, "path": rel.as_posix(), "error": f"target text matched {occurrences} times; provide more context"}
+    new_text = old_text.replace(target, replacement, 1)
+    if not _confirm_write_action(rel, old_text, new_text):
+        return {"ok": False, "path": rel.as_posix(), "error": "write cancelled or not approved"}
+    target_path.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "path": rel.as_posix(), "bytes": len(new_text.encode("utf-8"))}
+
+
+def write_file(args: dict[str, Any]) -> dict[str, Any]:
+    """Opt-in sandboxed file creation/overwrite inside AGENT_ROOT."""
+    if not write_enabled():
+        raise PermissionError("write tools disabled; enable with --allow-write or AGENT_ALLOW_WRITE=1")
+    root = AGENT_ROOT.resolve(strict=True)
+    rel = _normalize_tool_path(str(args["path"]).strip(), root)
+    if _is_sensitive(rel):
+        raise PermissionError("blocked sensitive path")
+    target_path = root.joinpath(rel)
+    overwrite = bool(args.get("overwrite", False))
+    exists = target_path.exists()
+    if exists and not overwrite:
+        return {"ok": False, "path": rel.as_posix(), "error": "file already exists and overwrite=false"}
+    old_text = target_path.read_text(encoding="utf-8") if exists and target_path.is_file() else ""
+    new_text = str(args["content"])
+    if not _confirm_write_action(rel, old_text, new_text):
+        return {"ok": False, "path": rel.as_posix(), "error": "write cancelled or not approved"}
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(new_text, encoding="utf-8")
+    return {"ok": True, "path": rel.as_posix(), "bytes": len(new_text.encode("utf-8")), "overwrote": exists}
+
+
 TOOLS = {
     "list_tools": list_tools,
     "read_file": read_file,
     "list_files": list_files,
     "search_files": search_files,
+    "git_status": git_status,
+    "git_diff": git_diff,
+    "edit_file": edit_file,
+    "write_file": write_file,
 }
 
 
@@ -1918,10 +2188,14 @@ Rules for this answer:
   requests, keep consistent with your earlier answers, and reuse relevant
   earlier information when answering this turn.
 - Choose tools for CURRENT USER REQUEST, not for earlier tool calls or earlier
-  answers. `list_tools` only lists available capabilities; it does not inspect
-  files or satisfy a request to read/search/list repository content. If the
-  current request requires repository evidence, call `read_file`, `list_files`,
-  or `search_files` with args for what is needed.
+  answers. For greetings, small talk, or general questions that do not ask
+  about repository files or tools, return `{{"action":"final","answer":"..."}}`
+  immediately — do NOT call `list_tools` or any other tool.
+- Only call `list_tools` when the user explicitly asks what tools or
+  capabilities you have. `list_tools` does not inspect files or satisfy a
+  request to read/search/list repository content. If the current request
+  requires repository evidence, call `read_file`, `list_files`, `search_files`,
+  `git_status`, or `git_diff` with args for what is needed.
 - If CURRENT USER REQUEST names a file/path, inspect that exact path with
   `read_file` (or `list_files` for a directory); don't first use `search_files`.
   Sensitive/blocked paths still get a `read_file` attempt returning `blocked`;
@@ -2078,11 +2352,38 @@ def run_agent(
     on_event: Any | None = None,
     list_tools_direct: bool = True,
     stream_output: bool = False,
+    on_confirm_write: Callable[[str, str], bool] | None = None,
 ) -> str:
     if max_steps < 1:
         raise ValueError("max_steps must be >= 1")
     if max_tokens < 1:
         raise ValueError("max_tokens must be >= 1")
+
+    write_token = _WRITE_APPROVAL_CTX.set(on_confirm_write)
+    try:
+        return _run_agent_inner(
+            user_request,
+            max_steps=max_steps,
+            max_tokens=max_tokens,
+            history=history,
+            on_event=on_event,
+            list_tools_direct=list_tools_direct,
+            stream_output=stream_output,
+        )
+    finally:
+        _WRITE_APPROVAL_CTX.reset(write_token)
+
+
+def _run_agent_inner(
+    user_request: str,
+    *,
+    max_steps: int = 4,
+    max_tokens: int = 512,
+    history: list[dict[str, Any]] | None = None,
+    on_event: Any | None = None,
+    list_tools_direct: bool = True,
+    stream_output: bool = False,
+) -> str:
 
     events = history if history is not None else []
     recent_tool_keys: list[str] = []
@@ -2092,11 +2393,15 @@ def run_agent(
             on_event({"kind": kind, **payload})
 
     def call_model(prompt: str, *, step: int, tools: bool) -> str:
-        if not stream_output:
-            return call_asm_llm(prompt, max_tokens=max_tokens)
-        def forward_chunk(chunk: str) -> None:
-            emit("model_output_chunk", output=chunk, step=step, tools=tools)
-        return call_asm_llm_stream(prompt, max_tokens=max_tokens, on_chunk=forward_chunk)
+        token = _JSON_MODE_CTX.set(tools)
+        try:
+            if not stream_output:
+                return call_asm_llm(prompt, max_tokens=max_tokens)
+            def forward_chunk(chunk: str) -> None:
+                emit("model_output_chunk", output=chunk, step=step, tools=tools)
+            return call_asm_llm_stream(prompt, max_tokens=max_tokens, on_chunk=forward_chunk)
+        finally:
+            _JSON_MODE_CTX.reset(token)
 
     routing_mode = os.environ.get("AGENT_TOOL_ROUTING", "auto").strip().lower()
     tools_disabled = os.environ.get("AGENT_ENABLE_TOOLS", "1").strip().lower() in {"0", "false", "no", "off"}

@@ -1,6 +1,6 @@
 # Terminal-only agent + evaluation harness
 
-No web UI. No third-party packages. Uses **local `llm.asm` `asm-llm`** by default; an optional **GPU backend** uses any OpenAI-compatible chat server (for example llama.cpp `llama-server` on Vulkan/ROCm/CUDA). Neither backend needs native model tool calling: `agent.wrapper` renders a strict JSON protocol and implements a bounded host-side tool loop.
+No web UI. Core agent uses the standard library; CLI rendering uses **Rich**, **prompt_toolkit**, and **diff-match-patch** (`pip install -r requirements-cli.txt`). Uses **local `llm.asm` `asm-llm`** by default; an optional **GPU backend** uses any OpenAI-compatible chat server (for example llama.cpp `llama-server` on Vulkan/ROCm/CUDA). Neither backend needs native model tool calling: `agent.wrapper` renders a strict JSON protocol and implements a bounded host-side tool loop.
 
 ## Prerequisites
 

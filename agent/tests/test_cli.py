@@ -443,7 +443,8 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("read hello.txt", rendered)
         self.assertIn("Thought", rendered)
         self.assertIn("read_file", rendered)
-        self.assertIn("Assistant", rendered)
+        # Per new design: answer starts with ⏺ directly, no "Assistant · Xs" header
+        self.assertIn("⏺", rendered)
         self.assertIn("TRANSCRIPT_ANSWER", rendered)
 
     def test_print_answer_preserves_fenced_code(self) -> None:
@@ -578,6 +579,81 @@ class CliRenderingTests(unittest.TestCase):
         self.assertIn("ctx~100/1000", rendered)
         self.assertIn("1.2s", rendered)   # print_wrapped wraps; check fragments below if wrapped
         self.assertIn("1.2s", rendered.replace("\n", ""))
+
+
+class RichPromptDiffTests(unittest.TestCase):
+    def test_print_answer_rich_renders_markdown_code_and_tables(self) -> None:
+        import contextlib
+        import io
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            c.print_answer_rich(
+                "### Summary\n- `scenarios.json` + **bold**\n\n"
+                "```json\n{\"a\":1}\n```\n\n"
+                "| Tool | Args |\n| --- | --- |\n| `read_file` | `path` |"
+            )
+        rendered = output.getvalue()
+        self.assertIn("Summary", rendered)
+        self.assertIn("scenarios.json", rendered)
+        self.assertIn('{"a":1}', rendered)
+        self.assertIn("read_file", rendered)
+        self.assertNotIn("```json", rendered)
+
+    def test_render_diff_marks_insertion_and_deletion(self) -> None:
+        rendered = c.render_diff("hello world", "hello brave world")
+        self.assertIn("hello", rendered.plain)
+        self.assertIn("brave", rendered.plain)
+        self.assertTrue(any(span.style == "green" for span in rendered.spans))
+        rendered = c.render_diff("hello world", "hello")
+        self.assertTrue(any(span.style == "red strike" for span in rendered.spans))
+
+    def test_prompt_toolkit_completion_for_slash_and_safe_files(self) -> None:
+        from prompt_toolkit.document import Document
+
+        completer = c._AgentCompleter()
+        slash = [item.text for item in completer.get_completions(Document("/bac"), None)]
+        self.assertIn("/backend", slash)
+
+        old_candidates = c._safe_file_candidates
+        c._safe_file_candidates = lambda: ["README.md", "agent/cli.py", ".env"]
+        try:
+            file_completions = list(completer.get_completions(Document("read @RE"), None))
+            rendered = [item.text for item in file_completions]
+            self.assertIn("@README.md", rendered)
+        finally:
+            c._safe_file_candidates = old_candidates
+
+    def test_prompt_toolkit_shift_tab_binding_and_rendered_prompt(self) -> None:
+        cli = AgentCli(verbose=False)
+        session = cli._prompt_toolkit_session()
+
+        prompt = c._pt_prompt("agent")
+        self.assertTrue(any(text == "[agent]" for _style, text in prompt))
+        self.assertIn("❯", "".join(text for _style, text in prompt))
+
+        key_bindings = session.key_bindings
+        assert key_bindings is not None
+        rendered_keys = [
+            str(getattr(binding.keys[0], "value", binding.keys[0]) if binding.keys else "")
+            for binding in key_bindings.bindings
+        ]
+        self.assertIn("s-tab", rendered_keys)
+
+    def test_diff_command_uses_previous_two_answers(self) -> None:
+        import contextlib
+        import io
+
+        cli = AgentCli(verbose=False)
+        cli.session = [
+            {"kind": "assistant_final", "content": "hello world"},
+            {"kind": "assistant_final", "content": "hello brave world"},
+        ]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertFalse(cli.handle_slash("/diff"))
+        rendered = output.getvalue()
+        self.assertIn("brave", rendered)
 
 
 class CliUiTests(unittest.TestCase):

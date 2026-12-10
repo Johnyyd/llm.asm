@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import resource
 import sys
 import tempfile
@@ -57,6 +58,11 @@ class Scenario:
     expect_answer_equals: str | None = None
     expect_format_error: bool | None = None
     expect_event: str | None = None
+    expect_tool_sequence: list[str] | None = None
+    expect_answer_regex: str | None = None
+    max_retries: int | None = None
+    max_duration_s: float | None = None
+    turns: list[str] = field(default_factory=list)
     tool_routing: str | None = None
     max_steps: int = 4
     max_tokens: int = 512
@@ -77,6 +83,9 @@ class Result:
     error: str = ""
     events: list[dict[str, Any]] = field(default_factory=list)
     model_calls: int = 0
+    format_errors: int = 0
+    tool_calls_count: int = 0
+    prompt_tokens_max: int = 0
     elapsed_s: float = 0.0
     llm_time_s: float = 0.0
     tool_time_s: float = 0.0
@@ -102,6 +111,12 @@ def scenario_from_dict(obj: dict[str, Any], index: int = 0) -> Scenario:
     routing = obj.get("tool_routing")
     if routing is not None and routing not in {"auto", "always", "never"}:
         raise ValueError("scenario.tool_routing must be auto|always|never")
+    turns = obj.get("turns") or []
+    if not isinstance(turns, list) or not all(isinstance(item, str) and item.strip() for item in turns):
+        raise ValueError("scenario.turns must be a list of non-empty strings")
+    seq = obj.get("expect_tool_sequence")
+    if seq is not None and (not isinstance(seq, list) or not all(isinstance(item, str) for item in seq)):
+        raise ValueError("scenario.expect_tool_sequence must be a list of strings")
     return Scenario(
         id=str(obj.get("id") or f"scenario-{index + 1}"),
         prompt=prompt,
@@ -116,6 +131,11 @@ def scenario_from_dict(obj: dict[str, Any], index: int = 0) -> Scenario:
         expect_answer_equals=obj.get("expect_answer_equals"),
         expect_format_error=obj.get("expect_format_error"),
         expect_event=obj.get("expect_event"),
+        expect_tool_sequence=seq,
+        expect_answer_regex=obj.get("expect_answer_regex"),
+        max_retries=int(obj["max_retries"]) if obj.get("max_retries") is not None else None,
+        max_duration_s=float(obj["max_duration_s"]) if obj.get("max_duration_s") is not None else None,
+        turns=list(turns),
         tool_routing=routing,
         max_steps=max(1, int(obj.get("max_steps", 4))),
         max_tokens=max(1, int(obj.get("max_tokens", 512))),
@@ -235,6 +255,30 @@ def score(scenario: Scenario, answer: str, events: list[dict[str, Any]]) -> list
             scenario.expect_event in kinds,
             f"expected event {scenario.expect_event!r}; got {kinds!r}",
         ))
+    if scenario.expect_tool_sequence is not None:
+        names = [str(event.get("name", "")) for event in tool_calls]
+        idx = 0
+        for name in names:
+            if idx < len(scenario.expect_tool_sequence) and name == scenario.expect_tool_sequence[idx]:
+                idx += 1
+        checks.append(Check(
+            "expected_tool_sequence",
+            idx == len(scenario.expect_tool_sequence),
+            f"expected subsequence {scenario.expect_tool_sequence!r}; got {names!r}",
+        ))
+    if scenario.expect_answer_regex is not None:
+        matched = re.search(scenario.expect_answer_regex, answer) is not None
+        checks.append(Check(
+            "answer_regex",
+            matched,
+            f"expected regex {scenario.expect_answer_regex!r}; got {answer[:500]!r}",
+        ))
+    if scenario.max_retries is not None:
+        checks.append(Check(
+            "max_retries",
+            len(format_errors) <= scenario.max_retries,
+            f"format_errors={len(format_errors)}; max_retries={scenario.max_retries}",
+        ))
 
     return checks
 
@@ -276,13 +320,18 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
             os.environ["AGENT_TOOL_ROUTING"] = scenario.tool_routing
             os.environ["AGENT_ENABLE_TOOLS"] = "0" if scenario.tool_routing == "never" else "1"
         history: list[dict[str, Any]] = []
-        answer = aw.run_agent(
-            scenario.prompt,
-            max_steps=scenario.max_steps,
-            max_tokens=scenario.max_tokens,
-            history=history,
-            on_event=events.append,
-        )
+        all_prompts = [scenario.prompt, *scenario.turns]
+        for turn_prompt in all_prompts:
+            start_len = len(history)
+            answer = aw.run_agent(
+                turn_prompt,
+                max_steps=scenario.max_steps,
+                max_tokens=scenario.max_tokens,
+                history=history,
+                on_event=events.append,
+            )
+            history.insert(start_len, {"kind": "user", "content": turn_prompt})
+            history.append({"kind": "assistant_final", "content": answer})
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     finally:
@@ -301,10 +350,22 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
     # when a scenario fails mid-run; `passed` still requires no error.
     checks = score(scenario, answer, events)
     elapsed_s = time.monotonic() - started
+    if scenario.max_duration_s is not None:
+        checks.append(Check(
+            "max_duration_s",
+            elapsed_s <= scenario.max_duration_s,
+            f"elapsed_s={elapsed_s:.3f}; max_duration_s={scenario.max_duration_s:.3f}",
+        ))
     llm_time_s = sum(float(event.get("duration_s", 0.0)) for event in events if event.get("kind") == "model_output")
     tool_time_s = sum(float(event.get("duration_s", 0.0)) for event in events if event.get("kind") == "tool_result")
     wrapper_overhead_s = max(0.0, elapsed_s - llm_time_s - tool_time_s)
     peak_ram_kib = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    format_errors_count = sum(1 for event in events if event.get("kind") == "format_error")
+    tool_calls_count = sum(1 for event in events if event.get("kind") == "tool_call")
+    prompt_tokens_max = max(
+        (int(event.get("prompt_tokens_est", 0)) for event in events if event.get("kind") == "context_budget"),
+        default=0,
+    )
     return Result(
         scenario_id=scenario.id,
         checks=checks,
@@ -312,6 +373,9 @@ def run_scenario(scenario: Scenario, backend: str = "mock") -> Result:
         error=error,
         events=events,
         model_calls=len(model_inputs),
+        format_errors=format_errors_count,
+        tool_calls_count=tool_calls_count,
+        prompt_tokens_max=prompt_tokens_max,
         elapsed_s=elapsed_s,
         llm_time_s=llm_time_s,
         tool_time_s=tool_time_s,
@@ -451,6 +515,9 @@ def result_to_json(result: Result) -> dict[str, Any]:
         "answer": result.answer,
         "error": result.error,
         "model_calls": result.model_calls,
+        "format_errors": result.format_errors,
+        "tool_calls": result.tool_calls_count,
+        "prompt_tokens_max": result.prompt_tokens_max,
         "elapsed_s": round(result.elapsed_s, 3),
         "llm_time_s": round(result.llm_time_s, 3),
         "tool_time_s": round(result.tool_time_s, 3),
@@ -463,7 +530,11 @@ def result_to_json(result: Result) -> dict[str, Any]:
 
 def print_result(result: Result, verbose: bool = False) -> None:
     mark = "PASS" if result.passed else "FAIL"
-    print(f"[{mark}] {result.scenario_id}  calls={result.model_calls} time={result.elapsed_s:.3f}s")
+    print(
+        f"[{mark}] {result.scenario_id}  calls={result.model_calls} "
+        f"tools={result.tool_calls_count} retries={result.format_errors} "
+        f"tokens_max={result.prompt_tokens_max} time={result.elapsed_s:.3f}s"
+    )
     print(
         f"  timing: llm={result.llm_time_s:.3f}s tool={result.tool_time_s:.3f}s "
         f"wrapper={result.wrapper_overhead_s:.3f}s peak_ram={result.peak_ram_kib}KiB"
@@ -510,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, help="sandbox AGENT_ROOT for read_file tests")
     parser.add_argument("--filter", help="only run scenario ids containing this substring")
     parser.add_argument("--json", action="store_true", help="print one JSON report object")
+    parser.add_argument("--save", type=Path, help="save JSON report to file for future baseline comparison")
+    parser.add_argument("--baseline", type=Path, help="compare results against a saved baseline JSON report")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -559,15 +632,48 @@ def main(argv: list[str] | None = None) -> int:
 
         passed = sum(1 for result in results if result.passed)
         total = len(results)
+        report = {
+            "passed": passed,
+            "total": total,
+            "results": [result_to_json(result) for result in results],
+        }
+        if args.save:
+            args.save.parent.mkdir(parents=True, exist_ok=True)
+            args.save.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        regression_failed = False
+        if args.baseline:
+            try:
+                base_raw = json.loads(args.baseline.read_text(encoding="utf-8"))
+                base_by_id = {
+                    str(item.get("id")): item
+                    for item in (base_raw.get("results") or [])
+                    if isinstance(item, dict)
+                }
+            except (OSError, json.JSONDecodeError) as e:
+                print(f"error: cannot read baseline {args.baseline}: {e}", file=sys.stderr)
+                return 2
+            if not args.json:
+                print("\nBaseline comparison:")
+            for result in results:
+                prev = base_by_id.get(result.scenario_id)
+                if not prev:
+                    continue
+                prev_passed = bool(prev.get("passed"))
+                prev_retries = int(prev.get("format_errors", 0))
+                if prev_passed and not result.passed:
+                    regression_failed = True
+                if not args.json and (prev_passed != result.passed or result.format_errors != prev_retries):
+                    print(
+                        f"  {result.scenario_id}: passed {prev_passed}->{result.passed}, "
+                        f"retries {prev_retries}->{result.format_errors}"
+                    )
+
         if args.json:
-            print(json.dumps({
-                "passed": passed,
-                "total": total,
-                "results": [result_to_json(result) for result in results],
-            }, ensure_ascii=False))
+            print(json.dumps(report, ensure_ascii=False))
         else:
             print(f"\n{passed}/{total} passed")
-        return 0 if passed == total else 1
+        return 0 if (passed == total and not regression_failed) else 1
     finally:
         if temp_dir is not None:
             aw.AGENT_ROOT = old_root

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Interactive terminal CLI (Claude Code-style UX) for agent.wrapper.
+"""Interactive terminal CLI for `agent.wrapper`.
 
-Pure Python stdlib. Underlying llm.asm `asm-llm` must already run.
-Commands inside interactive mode start with `/`; type /help.
+Rendering uses `rich`; line editing/completion uses `prompt_toolkit`.
+`/diff` uses `diff-match-patch`. Install `requirements-cli.txt`.
 No arbitrary shell execution; read-only list_tools + read_file + list_files + search_files are exposed.
+Commands inside interactive mode start with `/`; type /help.
 """
 from __future__ import annotations
 
@@ -20,6 +21,17 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from diff_match_patch import diff_match_patch
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.history import InMemoryHistory
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.shortcuts import PromptSession
+from prompt_toolkit.styles import Style
+from rich.console import Console
+from rich.panel import Panel as RichPanel
+from rich.markdown import Markdown
+from rich.text import Text
 
 try:
     import readline  # enables line editing / in-memory history + resize redisplay on Linux
@@ -70,6 +82,7 @@ Slash commands:
   /compact                 Compact (default): tool summary, hide raw output
   /mode [MODE]             Show/set final|compact|verbose
   /last                    Repeat previous answer without calling the LLM
+  /diff                    Show semantic diff between last two answers (diff-match-patch)
   /fullscreen  /tui        Full-screen curses transcript; return with /quit or Ctrl+D
   /history [N]             Show last N turns (default 6)
   /memory                  Show long-term memory + status; /memory clear|on|off
@@ -254,6 +267,67 @@ def _muted(text: str) -> str:
     return paint(text, color=_tone("muted", "bright_black"), dim=True)
 
 
+def _rich_console() -> Console:
+    """Rich console sharing responsive width + repo color policy."""
+    return Console(
+        highlight=False,
+        emoji=False,
+        force_terminal=color_enabled(),
+        no_color=not color_enabled(),
+        width=_terminal_width(),
+    )
+
+
+def print_answer_rich(text: Any, *, bullet: bool = False) -> None:
+    """Render normal agent answers as Rich Markdown instead of custom parsing."""
+    if not bullet:
+        _rich_console().print(Markdown(str(text), code_theme="monokai", hyperlinks=False))
+        return
+    import io
+
+    width = max(24, _terminal_width() - 2)
+    buf = io.StringIO()
+    console = Console(
+        file=buf,
+        highlight=False,
+        emoji=False,
+        force_terminal=color_enabled(),
+        no_color=not color_enabled(),
+        width=width,
+    )
+    console.print(Markdown(str(text), code_theme="monokai", hyperlinks=False))
+    lines = buf.getvalue().rstrip("\n").splitlines()
+    if not lines:
+        print(paint(_marker("run"), color=_accent(), bold=True))
+        return
+    prefix = paint(_marker("run"), color=_accent(), bold=True) + " "
+    print(prefix + lines[0])
+    for line in lines[1:]:
+        print("  " + line)
+
+
+def render_diff(old: str, new: str) -> Text:
+    """Semantic diff rendering powered by `diff-match-patch`."""
+    matcher = diff_match_patch()
+    differences = matcher.diff_main(str(old), str(new))
+    matcher.diff_cleanupSemantic(differences)
+    rendered = Text()
+    for operation, data in differences:
+        if not data:
+            continue
+        if operation == 1:
+            rendered.append(data, style="green")
+        elif operation == -1:
+            rendered.append(data, style="red strike")
+        else:
+            rendered.append(data, style="dim")
+    return rendered
+
+
+def print_diff(old: str, new: str) -> None:
+    _rich_console().print(render_diff(old, new))
+
+
 def _print_two_columns(left: str, right: str) -> None:
     """Print muted left/right footer columns when terminal width permits."""
     width = _terminal_width()
@@ -283,6 +357,42 @@ def _on_resize(signum: int, frame: Any) -> None:
     previous = _PREVIOUS_WINCH
     if callable(previous) and previous is not _on_resize:
         previous(signum, frame)
+
+
+def _pt_prompt(mode: str | None = None) -> list[tuple[str, str]]:
+    arrow = "❯" if _unicode() else ">"
+    tag = f"[{mode}]" if mode else ""
+    rendered = [("class:arrow", arrow)]
+    if tag:
+        rendered.append(("class:mode", tag))
+    rendered.append(("", " "))
+    return rendered
+
+
+class _AgentCompleter(Completer):
+    """Slash-command + safe `@file` completion for prompt_toolkit."""
+
+    def get_completions(self, document: Any, complete_event: Any):  # type: ignore[no-untyped-def]
+        text_before_cursor = document.text_before_cursor
+        if re.match(r"^\s*/[\w?-]*$", text_before_cursor):
+            prefix = text_before_cursor.strip()
+            start_position = -len(prefix)
+            for command in SLASH_COMMANDS:
+                if command.lower().startswith(prefix.lower()):
+                    yield Completion(command, start_position=start_position, display=command)
+            return
+
+        word = document.get_word_before_cursor(WORD=True)
+        if word.startswith("@"):
+            prefix = word[1:].lower()
+            for candidate in _safe_file_candidates():
+                if candidate.lower().startswith(prefix):
+                    yield Completion(
+                        "@" + candidate,
+                        start_position=-len(word),
+                        display=candidate,
+                        display_meta="file",
+                    )
 
 
 def _prompt(mode: str | None = None) -> str:
@@ -461,6 +571,16 @@ def _tool_call_summary(name: str, args: dict[str, Any]) -> str:
         if args.get("max_matches") is not None:
             extra.append(f"max={args.get('max_matches')}")
         return " ".join([f"search_files {pattern!r}", path, *extra])
+    if name == "git_status":
+        path = _clip(args.get("path", "."), 100)
+        return f"git_status {path}" if path != "." else "git_status"
+    if name == "git_diff":
+        path = _clip(args.get("path", "."), 100)
+        extra = ["staged"] if args.get("staged") else []
+        return " ".join(["git_diff", *( [path] if path != "." else [] ), *extra])
+    if name in {"edit_file", "write_file"}:
+        path = _clip(args.get("path", "?"), 100)
+        return f"{name} {path}"
     return name
 
 
@@ -510,6 +630,22 @@ def _tool_result_summary(name: str, result: Any) -> tuple[str, bool, bool]:
         tools = result.get("tools", [])
         count = len(tools) if isinstance(tools, list) else "?"
         return f"list_tools · {count} read-only tools", ok, False
+    if name == "git_status":
+        entries = result.get("entries", [])
+        count = len(entries) if isinstance(entries, list) else "?"
+        branch = result.get("branch", "")
+        state = "clean" if result.get("clean") else f"{count} changed"
+        prefix = f"git_status ({branch}) · " if branch else "git_status · "
+        return f"{prefix}{state}{' · truncated' if truncated else ''}", ok, truncated
+    if name == "git_diff":
+        path = _clip(result.get("path", "."), 80)
+        lines = result.get("lines_returned", 0)
+        total = result.get("total_lines", lines)
+        return f"git_diff {path} · {lines}/{total} lines{' · truncated' if truncated else ''}", ok, truncated
+    if name in {"edit_file", "write_file"}:
+        path = _clip(result.get("path", "?"), 80)
+        size = result.get("bytes", 0)
+        return f"{name} {path} · {size} bytes", ok, False
     return f"{name} ok{' · truncated' if truncated else ''}", ok, truncated
 
 
@@ -766,9 +902,9 @@ def print_answer(text: Any) -> None:
 MODES = {"final", "compact", "verbose"}
 
 SLASH_COMMANDS = sorted({
-    "/help", "/clear", "/reset", "/new", "/status", "/model", "/root", "/pwd", "/tools",
+    "/help", "/clear", "/reset", "/new", "/status", "/model", "/root", "/pwd", "/tools", "/write",
     "/max-steps", "/steps", "/max-tokens", "/tokens", "/ctx", "/context", "/threads",
-    "/mode", "/trace", "/verbose", "/quiet", "/compact", "/last", "/history", "/memory",
+    "/mode", "/trace", "/verbose", "/quiet", "/compact", "/last", "/diff", "/history", "/memory",
     "/fullscreen", "/tui", "/events", "/harness", "/eval", "/theme", "/color", "/routing", "/backend", "/quit", "/exit", "/q",
 })
 
@@ -816,6 +952,56 @@ def _short_root(root: Path) -> str:
         return "~/" + resolved.relative_to(home).as_posix()
     except (OSError, ValueError):
         return str(root)
+
+
+class _CompactAnswerStreamer:
+    """Incrementally extract and print final answer text during compact streaming."""
+
+    _KEY_RE = re.compile(r'"answer"\s*:\s*"')
+
+    def __init__(self, *, tools: bool) -> None:
+        self.tools = tools
+        self.started = False
+        self.finished = False
+        self._buf = ""
+        self._cursor = 0
+        self._escape = False
+
+    def feed(self, chunk: str) -> str:
+        if self.finished or not chunk:
+            return ""
+        if not self.tools:
+            self.started = True
+            return chunk
+        self._buf += chunk
+        if not self.started:
+            match = self._KEY_RE.search(self._buf)
+            if not match:
+                return ""
+            self.started = True
+            self._cursor = match.end()
+        out: list[str] = []
+        while self._cursor < len(self._buf):
+            ch = self._buf[self._cursor]
+            self._cursor += 1
+            if self._escape:
+                self._escape = False
+                if ch == "n":
+                    out.append("\n")
+                elif ch == "t":
+                    out.append("\t")
+                elif ch == "r":
+                    out.append("\r")
+                else:
+                    out.append(ch)
+            elif ch == "\\":
+                self._escape = True
+            elif ch == '"':
+                self.finished = True
+                break
+            else:
+                out.append(ch)
+        return "".join(out)
 
 
 class AgentCli:
@@ -884,6 +1070,40 @@ class AgentCli:
             self.set_chat_mode()
         return _prompt(self.agent_mode())
 
+    def _prompt_toolkit_session(self) -> PromptSession:
+        session = getattr(self, "_pt_session", None)
+        if session is not None:
+            return session
+
+        key_bindings = KeyBindings()
+
+        @key_bindings.add("s-tab")
+        def _toggle_agent(event: Any) -> None:
+            self.toggle_agent_mode()
+            event.app.invalidate()
+
+        # Build footer for bottom_toolbar; will be updated each turn via get_bottom_toolbar
+        def get_bottom_toolbar():
+            elapsed = getattr(self, "_printed_elapsed", None)
+            return self._footer_text(elapsed)
+
+        session = PromptSession(
+            history=InMemoryHistory(),
+            completer=_AgentCompleter(),
+            key_bindings=key_bindings,
+            style=Style.from_dict({
+                "arrow": "ansicyan bold",
+                "mode": "ansibrightblack",
+                "bottom-toolbar": "bg:default ansibrightblack",
+                "bottom-toolbar.text": "bg:default ansibrightblack",
+            }),
+            complete_while_typing=True,
+            multiline=False,
+            bottom_toolbar=get_bottom_toolbar,
+        )
+        self._pt_session = session
+        return session
+
     def read_input(self) -> str:
         """Read a line; Shift+Tab toggles chat/agent mode in place on a TTY."""
         prompt = _prompt(self.agent_mode())
@@ -893,6 +1113,15 @@ class AgentCli:
         except Exception:
             stdin_tty = False
         if stdin_tty:
+            use_prompt_toolkit = os.environ.get("AGENT_PROMPT_TOOLKIT", "1").strip().lower() not in {
+                "0", "false", "no", "off",
+            }
+            if use_prompt_toolkit:
+                try:
+                    session = self._prompt_toolkit_session()
+                    return session.prompt(message=lambda: _pt_prompt(self.agent_mode()))
+                except (ImportError, AttributeError, OSError):
+                    pass
             try:
                 from agent import lineedit
             except ImportError:
@@ -935,16 +1164,29 @@ class AgentCli:
 
         if kind == "model_call":
             self._streaming_model_output = False
+            self._compact_streamer = None
             spinner_start("Thinking")
         elif kind == "model_output_chunk":
             spinner_stop()
+            chunk = str(event.get("output", ""))
             if mode == "verbose":
                 if not self._streaming_model_output:
                     print()
                     print(paint("[model output stream]", color=muted, bold=True))
                     self._streaming_model_output = True
-                chunk = str(event.get("output", ""))
                 print(chunk, end="", flush=True)
+            elif mode == "compact":
+                streamer = getattr(self, "_compact_streamer", None)
+                if streamer is None:
+                    streamer = _CompactAnswerStreamer(tools=bool(event.get("tools", True)))
+                    self._compact_streamer = streamer
+                was_started = streamer.started
+                delta = streamer.feed(chunk)
+                if delta:
+                    if not was_started:
+                        print(paint(_marker("run"), color=accent, bold=True) + " ", end="", flush=True)
+                        self._streamed_answer = True
+                    print(delta, end="", flush=True)
         elif kind == "model_output":
             spinner_stop()
             if mode == "verbose":
@@ -962,11 +1204,15 @@ class AgentCli:
                     print_wrapped("[model output]" + suffix + " " + _pretty_model_output(output), color=muted, dim=True)
                 self._streaming_model_output = False
             elif mode == "compact":
-                # Persistent reasoning marker so the turn still shows that the
-                # LM ran after the spinner clears (raw JSON stays verbose-only).
-                duration = event.get("duration_s")
-                took = f" for {float(duration):.1f}s" if isinstance(duration, (int, float)) else ""
-                print_wrapped("  " + _marker("think") + f" Thought{took}", color=muted, dim=True)
+                if getattr(self, "_streamed_answer", False):
+                    print()
+                    self._compact_streamer = None
+                else:
+                    # Persistent reasoning marker so the turn still shows that the
+                    # LM ran after the spinner clears (raw JSON stays verbose-only).
+                    duration = event.get("duration_s")
+                    took = f" for {float(duration):.1f}s" if isinstance(duration, (int, float)) else ""
+                    print_wrapped("  " + _marker("think") + f" Thought{took}", color=muted, dim=True)
         elif kind == "tool_call":
             spinner_stop()
             name = str(event.get("name", "tool"))
@@ -995,16 +1241,19 @@ class AgentCli:
         elif kind == "format_error":
             spinner_stop()
             if mode != "final":
-                retry_prefix = "  " + _marker("retry") + " invalid model output; retrying"
+                # Show think marker with retry info; hide error details to avoid
+                # leaving "scar" log lines on screen. Details only visible in
+                # verbose/trace mode and disappear on successful retry.
+                think_text = "  " + _marker("think") + " invalid model output; retrying"
                 if mode == "verbose":
-                    print_wrapped(retry_prefix, color=warning)
-                    print_wrapped(str(event.get("error", "invalid output")), color=warning)
-                    previous = str(event.get("output", event.get("model_output_prefix", "")))
-                    if previous:
-                        print_wrapped("[previous output] " + _short(previous, 1_500), color=muted, dim=True)
+                    print_wrapped(think_text, color=warning)
+                    # In verbose: show error briefly; it will be replaced on success
+                    error = str(event.get("error", "invalid output"))
+                    if error:
+                        print_wrapped(_clip(error, 180), color=warning, dim=True)
                 else:
-                    error_detail = _clip(str(event.get("error", "invalid output")).splitlines()[0], 180)
-                    print_wrapped(retry_prefix + (f" · {error_detail}" if error_detail else ""), color=warning)
+                    # Compact mode: just the think marker, no error detail
+                    print_wrapped(think_text, color=muted, dim=True)
                 spinner_start("Thinking")
         elif kind == "context_budget":
             spinner_stop()
@@ -1127,11 +1376,18 @@ class AgentCli:
         self._saw_other_tools = False
         self._last_context = None
         self._streaming_model_output = False
+        self._streamed_answer = False
+        self._compact_streamer = None
         started = time.monotonic()
         print()
         print(paint(_rule(), color=_tone("muted", "bright_black"), dim=True))
         self._print_user_message(request)
         print()
+        stream_enabled = self.verbose or (
+            self.mode == "compact"
+            and _tty()
+            and os.environ.get("AGENT_STREAM", "1").strip().lower() not in {"0", "false", "no", "off"}
+        )
         try:
             answer = aw.run_agent(
                 request,
@@ -1140,7 +1396,8 @@ class AgentCli:
                 history=self.session,
                 on_event=self.print_event,
                 list_tools_direct=False,
-                stream_output=self.verbose,
+                stream_output=stream_enabled,
+                on_confirm_write=self._confirm_write,
             )
         except KeyboardInterrupt:
             self._spinner_stop()
@@ -1166,18 +1423,38 @@ class AgentCli:
         self._spinner_stop()
         self.save_memory()
         print()
-        print(paint(_rule(), color=_accent(), dim=True))
-        took = time.monotonic() - started
-        header = _marker("run") + " Assistant"
-        if took >= 1:
-            header += (" · " if _unicode() else " | ") + f"{took:.1f}s"
-        print(paint(header, color=_accent(), bold=True))
-        if self._saw_list_tools and not self._saw_other_tools and self.mode != "verbose":
-            print_answer(_render_compact_tool_listing())
+        if self._streamed_answer:
+            pass
+        elif self._saw_list_tools and not self._saw_other_tools and self.mode != "verbose" and not str(answer).strip():
+            print_answer_rich(_render_compact_tool_listing(), bullet=True)
         else:
-            print_answer(answer)
-        _printed_elapsed = time.monotonic() - started
-        self._footer(_printed_elapsed)
+            print_answer_rich(answer, bullet=True)
+        self._printed_elapsed = time.monotonic() - started
+        # Bottom rule framing the input area
+        print(paint(_rule(_terminal_width(), char="─" if _unicode() else "-"), color=_tone("muted", "bright_black"), dim=True))
+
+    def _confirm_write(self, path: str, diff_text: str) -> bool:
+        """Interactive confirmation with diff preview before edit_file/write_file writes."""
+        self._spinner_stop()
+        print()
+        print(paint(f"[write confirmation] {path}", color=_tone("warning", "yellow"), bold=True))
+        if diff_text.strip():
+            for line in diff_text.splitlines()[:60]:
+                if line.startswith("+") and not line.startswith("+++"):
+                    print(paint(line, color=_tone("success", "green")))
+                elif line.startswith("-") and not line.startswith("---"):
+                    print(paint(line, color=_tone("error", "red")))
+                elif line.startswith("@@"):
+                    print(paint(line, color=_accent()))
+                else:
+                    print(paint(line, color=_tone("muted", "bright_black"), dim=True))
+        try:
+            if not sys.stdin.isatty():
+                return False
+            reply = input(paint(f"Apply changes to {path}? [y/N]: ", color=_tone("warning", "yellow"), bold=True))
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return reply.strip().lower() in {"y", "yes"}
 
     def _print_user_message(self, request: str) -> None:
         """Echo the user's request with a hanging indent, Claude Code `❯` style."""
@@ -1188,14 +1465,17 @@ class AgentCli:
         for line in lines[1:]:
             print("  " + paint(line, color=color), flush=True)
 
-    def _footer(self, elapsed_s: float) -> None:
+    def _footer_text(self, elapsed_s: float | None = None) -> str:
+        """Return single-line footer string for prompt_toolkit bottom_toolbar without printing."""
         context = self._last_context or {}
-        try:
-            prompt_est = int(context.get("prompt_tokens_est", 0))
-            reserved = int(context.get("prompt_budget_tokens", 0))
-            ctx_len = int(context.get("ctx", aw.CTX))
-            ctx_text = f"ctx~{prompt_est}/{reserved} reserved · ctx {ctx_len}"
-        except (TypeError, ValueError):
+        if self._last_context:
+            try:
+                prompt_est = int(context.get("prompt_tokens_est", 0))
+                reserved = int(context.get("prompt_budget_tokens", 0))
+                ctx_text = f"ctx~{prompt_est}/{reserved}"
+            except (TypeError, ValueError):
+                ctx_text = f"ctx {aw.CTX}"
+        else:
             ctx_text = f"ctx {aw.CTX}"
         branch = _git_branch(aw.AGENT_ROOT)
         location = _short_root(aw.AGENT_ROOT) + (f" ({branch})" if branch else "")
@@ -1204,18 +1484,31 @@ class AgentCli:
             if aw.active_backend() == "asm"
             else "gpu:" + (aw.OPENAI_MODEL or "server")
         )
-        parts = [
-            self.agent_mode(),
-            self.mode,
-            engine,
-            ctx_text,
-            f"{elapsed_s:.1f}s",
-            location,
-        ]
-        separator = " · " if _unicode() else " | "
-        left = separator.join(parts)
-        right = separator.join(["shift+tab", "/help", "/model", "/backend"])
-        _print_two_columns(left, right)
+        parts = [self.agent_mode(), self.mode, engine, ctx_text]
+        if elapsed_s is not None:
+            parts.append(f"{elapsed_s:.1f}s")
+        core = " · ".join(parts)
+        right = "? for shortcuts" if _unicode() else "Shift+Tab: mode"
+        max_width = max(24, _terminal_width() - 1)
+        sep = " | "
+        ellipsis = "…" if _unicode() else "~"
+        full_left = f"{core} · {location}"
+        if len(full_left) + len(sep) + len(right) <= max_width:
+            return f"{full_left}{sep}{right}"
+        # Truncate location first so mode/engine/ctx/elapsed stay intact.
+        avail_loc = max_width - len(core) - 3 - len(sep) - len(right)
+        if avail_loc >= 6:
+            loc_clipped = location[: avail_loc - 1] + ellipsis
+            return f"{core} · {loc_clipped}{sep}{right}"
+        avail_core = max(8, max_width - len(sep) - len(right))
+        core_clipped = core if len(core) <= avail_core else core[: max(1, avail_core - 1)] + ellipsis
+        return f"{core_clipped}{sep}{right}"
+
+    def _footer(self, elapsed_s: float) -> str:
+        """Print and return footer string."""
+        footer_text = self._footer_text(elapsed_s)
+        print_wrapped(footer_text, color=_tone("muted", "bright_black"), dim=True)
+        return footer_text
 
     # ------------------------------ slash commands ---------------------------
 
@@ -1295,6 +1588,20 @@ class AgentCli:
         if command == "pwd":
             print_wrapped(str(Path.cwd()))
             return False
+        if command == "write":
+            arg = rest.strip().lower()
+            if not arg:
+                print(f"write_tools = {'on' if aw.write_enabled() else 'off'}")
+            elif arg in {"on", "1", "true", "enable"}:
+                aw.ALLOW_WRITE = True
+                print("write_tools = on (confirmation required per write)")
+            elif arg in {"off", "0", "false", "disable"}:
+                aw.ALLOW_WRITE = False
+                print("write_tools = off (read-only)")
+            else:
+                print("error: /write [on|off]")
+            return False
+
         if command == "tools":
             tools_disabled = os.environ.get("AGENT_ENABLE_TOOLS", "1").strip().lower() in {"0", "false", "no", "off"}
             routing_mode = os.environ.get("AGENT_TOOL_ROUTING", "auto").strip().lower()
@@ -1363,9 +1670,20 @@ class AgentCli:
         if command == "last":
             if self.last_answer:
                 print()
-                print_answer(self.last_answer)
+                print_answer_rich(self.last_answer)
             else:
                 print("no previous answer")
+            return False
+        if command == "diff":
+            answers = [
+                str(event.get("content", ""))
+                for event in self.session
+                if event.get("kind") == "assistant_final"
+            ]
+            if len(answers) < 2:
+                print("no previous answer pair to diff")
+            else:
+                print_diff(answers[-2], answers[-1])
             return False
         if command in {"memory", "mem"}:
             choice = rest.strip().lower()
@@ -1629,6 +1947,7 @@ class AgentCli:
         if branch:
             root_display += f" ({branch})"
         print_wrapped("root    : " + root_display, width=width)
+
         print_wrapped("output  : " + self.mode + "  (/mode)", width=width, color=_tone("muted", "bright_black"), dim=True)
         chat_mode = self.agent_mode() == "chat"
         sep = " · " if unicode else " | "
@@ -1639,12 +1958,7 @@ class AgentCli:
             ]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
         )
-        tools = (
-            "tools   : disabled in chat mode; Shift+Tab to re-enable"
-            if chat_mode
-            else "tools   : read-only list_tools · read_file · list_files · search_files"
-        ) + (sep + "theme=" + os.environ.get("AGENT_THEME", "claude") if unicode else "")
-        print_wrapped(tools, width=width, color=_tone("muted", "bright_black"), dim=True)
+        # Only show /help and /status in banner; full tools list via /status command
         print_wrapped(
             sep.join(["/help", "/status", "Shift+Tab", "/mode", "/trace", "/backend", "/model", "/root", "/quit"]),
             width=width, color=_tone("muted", "bright_black"), dim=True,
@@ -1658,7 +1972,7 @@ class AgentCli:
                 print(paint("[warning]", color=_tone("warning", "yellow")) + f" model not found: {aw.MODEL}; set `/model PATH` or `ASM_MODEL`.")
         else:
             print(paint("[gpu]", color=_tone("success", "green")) + f" OpenAI-compatible server → {aw.OPENAI_BASE_URL}; server must be running.")
-        print()
+        print(paint(_rule(), color=_tone("muted", "bright_black"), dim=True))
 
 
     def repl(self) -> None:
@@ -1729,6 +2043,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--trace", action="store_true", help="verbose mode; raw model output + full tool result")
     parser.add_argument("--mode", choices=sorted(MODES), default=os.environ.get("AGENT_UI_MODE", "compact"))
     parser.add_argument("--chat", action="store_true", help="fast chat mode: no tools, compact prompt, max_tokens<=256")
+    parser.add_argument("--allow-write", action="store_true", help="enable opt-in edit_file/write_file with confirmation")
     parser.add_argument("--version", action="version", version=f"asm-llm-agent {VERSION}")
     return parser.parse_args(argv)
 
@@ -1755,6 +2070,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["AGENT_TOOL_ROUTING"] = "never"
         os.environ["AGENT_ENABLE_TOOLS"] = "0"
         args.max_tokens = min(args.max_tokens, 256)
+    if args.allow_write:
+        aw.ALLOW_WRITE = True
 
     if args.quiet:
         mode = "final"
