@@ -975,7 +975,14 @@ class _CompactAnswerStreamer:
             return chunk
         self._buf += chunk
         if not self.started:
-            match = self._KEY_RE.search(self._buf)
+            search_from = 0
+            think_start = self._buf.rfind("<think>")
+            if think_start != -1:
+                think_end = self._buf.find("</think>", think_start)
+                if think_end == -1:
+                    return ""
+                search_from = think_end + len("</think>")
+            match = self._KEY_RE.search(self._buf, search_from)
             if not match:
                 return ""
             self.started = True
@@ -1180,10 +1187,9 @@ class AgentCli:
                 if streamer is None:
                     streamer = _CompactAnswerStreamer(tools=bool(event.get("tools", True)))
                     self._compact_streamer = streamer
-                was_started = streamer.started
                 delta = streamer.feed(chunk)
                 if delta:
-                    if not was_started:
+                    if not getattr(self, "_streamed_answer", False):
                         print(paint(_marker("run"), color=accent, bold=True) + " ", end="", flush=True)
                         self._streamed_answer = True
                     print(delta, end="", flush=True)

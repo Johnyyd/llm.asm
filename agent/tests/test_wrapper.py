@@ -1187,6 +1187,108 @@ class RecoveryTests(unittest.TestCase):
             self.assertIn("# llm.asm", retry_prompt)
             self.assertNotIn("SANDBOX ROOT (prefer relative tool paths", retry_prompt)
 
+    def test_read_file_large_file_range_not_marked_char_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lines = [f"line {i:04d} " + ("x" * 60) for i in range(1, 1501)]
+            (root / "big.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            old_root = aw.AGENT_ROOT
+            aw.AGENT_ROOT = root
+            try:
+                head = aw.read_file({"path": "big.py", "start_line": 1, "max_lines": 20})
+                self.assertFalse(head["truncated"])
+                self.assertTrue(head["has_more_lines"])
+                self.assertTrue(head["total_lines_exact"])
+                self.assertEqual(head["total_lines"], 1500)
+                self.assertEqual(head["lines_returned"], 20)
+
+                tail = aw.read_file({"path": "big.py", "start_line": 1400, "max_lines": 50})
+                self.assertFalse(tail["truncated"])
+                self.assertTrue(tail["has_more_lines"])
+                self.assertEqual(tail["lines_returned"], 50)
+                self.assertIn("line 1400", tail["content"])
+                self.assertIn("line 1449", tail["content"])
+            finally:
+                aw.AGENT_ROOT = old_root
+
+    def test_loop_detected_on_final_step_recovers_with_final_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "README.md").write_text("# llm.asm\nproject name", encoding="utf-8")
+            read = json.dumps({"action": "tool", "name": "read_file", "args": {"path": "README.md"}})
+            listed = json.dumps({"action": "tool", "name": "list_files", "args": {"path": "."}})
+            final = json.dumps({"action": "final", "answer": "llm.asm summary"})
+            outputs = [read, listed, read, final]
+            prompts: list[str] = []
+            old_root, old_call = aw.AGENT_ROOT, aw.call_asm_llm
+
+            def model(prompt: str, max_tokens: int = 512) -> str:
+                prompts.append(prompt)
+                return outputs[min(len(prompts) - 1, len(outputs) - 1)]
+
+            aw.AGENT_ROOT = root
+            aw.call_asm_llm = model
+            try:
+                result = aw.run_agent("explain README.md", max_steps=3, max_tokens=64)
+            finally:
+                aw.AGENT_ROOT = old_root
+                aw.call_asm_llm = old_call
+
+            self.assertEqual(result, "llm.asm summary")
+            self.assertEqual(len(prompts), 4)
+            self.assertIn("ONE FINAL JSON action", prompts[-1])
+
+    def test_loop_retry_prompt_suggests_next_start_line_for_truncated_read(self) -> None:
+        events = [
+            {
+                "kind": "tool_result",
+                "name": "read_file",
+                "content": {
+                    "ok": True,
+                    "path": "big.py",
+                    "start_line": 1,
+                    "end_line": 20,
+                    "lines_returned": 20,
+                    "total_lines": 1500,
+                    "has_more_lines": True,
+                    "truncated": False,
+                    "content": "line 1",
+                },
+            }
+        ]
+        prompt = aw.render_loop_retry_prompt(
+            "explain big.py",
+            events,
+            name="read_file",
+            args={"path": "big.py", "start_line": 1, "max_lines": 20},
+        )
+        self.assertIn("start_line=21", prompt)
+
+    def test_loop_retry_final_only_keeps_earlier_turn_tool_results(self) -> None:
+        events = [
+            {"kind": "user", "content": "explain previous"},
+            {"kind": "assistant_final", "content": "old answer"},
+            {
+                "kind": "tool_result",
+                "name": "read_file",
+                "content": {"ok": True, "path": "wrapper.py", "content": "def run_agent(): pass"},
+            },
+            {
+                "kind": "tool_result",
+                "name": "search_files",
+                "content": {"ok": True, "matches": [{"path": "wrapper.py", "line": 1, "text": "run_agent"}]},
+            },
+        ]
+        prompt = aw.render_loop_retry_prompt(
+            "explain wrapper.py",
+            events,
+            name="search_files",
+            args={"pattern": "explain", "path": "."},
+            final_only=True,
+        )
+        self.assertIn("def run_agent(): pass", prompt)
+        self.assertNotIn("old answer", prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -44,7 +44,7 @@ Supports `KEY=value`, `KEY="value"`, `KEY='value'`, `export KEY=value`, `#` comm
 
 ### Context budget (important)
 
-`asm-llm -c N` silently keeps only the **first** N tokens of a prompt. The system prompt is already ~4.3k chars (~1.3k tokens), and the user request sits at the **end**, so `ASM_CTX=1024` can drop the actual request. The wrapper therefore:
+`asm-llm -c N` silently keeps only the **first** N tokens of a prompt. The system prompt is already ~4.9k chars (~1.4k tokens), and the user request sits at the **end**, so `ASM_CTX=1024` can drop the actual request. The wrapper therefore:
 - estimates prompt tokens without a tokenizer (conservative ASCII + non-ASCII weighting);
 - renders prior user/assistant turns as a readable `PRIOR CONVERSATION` block (up to `AGENT_MAX_TURNS`, default 8) and recent tool calls/results separately, so follow-up questions stay linked to earlier turns;
 - shrinks the largest tool result and drops the oldest turns first instead of losing the newest evidence;
