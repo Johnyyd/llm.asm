@@ -1,7 +1,7 @@
 llama-server \
   -m models/gguf/FluentlyQwen3-Coder-4B.Q5_K_M.gguf \
   -ngl 99 \
-  -c 16384 \
+  -c 14336 \
   -np 1 \
   -fa on \
   -ctk q8_0 \
